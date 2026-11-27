@@ -399,7 +399,10 @@ def main():
             print(json.dumps({k:v for k,v in p.items() if k!="collector_url"},indent=2))
             say("RESULT=R81_PLAN_ONLY")
             return
-        gate.confirm_number(config["owner_phone"])
+        # The three-field confirmation is mandatory for new test deployments.
+        require(sys.stdin.isatty(),"INTERACTIVE_TERMINAL_REQUIRED")
+        gate.confirm_identity(config)
+        say("R81_IDENTITY_CONFIRMATION=PASS")
         owner,password=panel.credentials()
         p["owner"]=owner
         with tempfile.TemporaryDirectory(prefix="genius-r81-stage-") as tmp:

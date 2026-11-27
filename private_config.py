@@ -1,4 +1,4 @@
-"""Independent VM IAM authorization for the local, non-OTP installer prompt.
+"""Private configuration for local, non-OTP installer confirmation.
 
 No credentials are embedded. GCE access requires a VM service account with
 read access only to the particular private object. Non-GCE use needs a locally
@@ -11,6 +11,8 @@ import re
 import stat
 import urllib.request
 import urllib.parse
+
+from install_gate import valid_identity_config
 
 MAX=16384
 DEFAULT_COLLECTOR_URL="https://cdn.geniusapps.store/collector/history.json"
@@ -74,8 +76,20 @@ def from_file(path):
 
 
 def validate(d):
-    if (not isinstance(d,dict) or (not {"schema","owner_phone"}<=set(d) or not set(d)<={"schema","owner_phone","collector_url","collector_mode"}) or d["schema"]!=1
-            or not isinstance(d["owner_phone"],str) or not re.fullmatch(r"[0-9]{8}",d["owner_phone"])
+    if not isinstance(d,dict) or type(d.get("schema")) is not int:
+        raise ValueError("PRIVATE_CONFIG_SCHEMA")
+    allowed={"schema","collector_url","collector_mode"}
+    if d["schema"]==1:
+        required={"owner_phone"}
+        if not isinstance(d.get("owner_phone"),str) or not re.fullmatch(r"[0-9]{8}",d["owner_phone"]):
+            raise ValueError("PRIVATE_CONFIG_SCHEMA")
+    elif d["schema"]==2:
+        required={"identity_salt","identity_verifier"}
+        if not valid_identity_config(d):
+            raise ValueError("PRIVATE_CONFIG_SCHEMA")
+    else:
+        raise ValueError("PRIVATE_CONFIG_SCHEMA")
+    if (not required<=set(d) or not set(d)<=allowed|required
             or ("collector_url" in d and not isinstance(d["collector_url"],str))
             or d.get("collector_mode","https") not in ("https","gcs-private-relay")
             or (d.get("collector_mode")=="gcs-private-relay" and "collector_url" not in d)):
