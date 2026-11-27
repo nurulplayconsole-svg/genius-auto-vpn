@@ -66,3 +66,25 @@ Run `cloud_recovery_setup.py --project PROJECT_ID --project-number PROJECT_NUMBE
 On the existing source VPS run the hash-pinned `install_recovery_timer.py --apply` alongside the exact `recovery_snapshot.py` and `recovery_cloud.py`. It captures consistent state, encrypts entirely in memory for the provisioned public key, publishes to the private topic via VM identity and requires exact ciphertext readback from the private bucket before enabling only the new ten-minute backup timer. No existing services are restarted. Pub/Sub acceptance alone is not reported as backup success. Retry time and payload size are bounded. No automatic deletion/retention expiry is configured for stored snapshots so that the last backup can survive extended source downtime; storage usage grows. Protect the GCP account/project and KMS version from deletion. This protects against source VPS failure, not loss of the entire cloud project.
 
 `recovery_cloud.py --restore-check` is a memory-only validation for a new authorized GCE VM in the same project, using the dedicated recovery service account and cloud-platform scope. It lists the private backups, validates the latest candidate, unwraps the data key using KMS with CRC32C verification, authenticates/decrypts the archive and checks all peer mappings. It cannot change live state. It has not yet been executed against live Cloud KMS or a disposable target VPS. Old and new publishers must be fenced before migration; the current backup config is bound to the old VM identity. Full restore integration, endpoint migration, FastTrack qualification and the normal one-command production release are still pending.
+
+## R81.3 provider-independent recovery (supersedes the GCE-only setup for this deployment)
+
+The owner will delete the entire original Google Cloud project/account. Do not provision the R81.2 bucket, KMS or Pub/Sub resources there. Those resources would be lost too.
+
+`portable_recovery.py` implements a provider-independent offline archive using the already live-rehearsed consistent capture. It requires Python and the cryptography package, and uses no cloud API or network upload. Create a root-only recovery directory and capture with a new RSA-3072 key and AES-256-GCM encrypted archive. Verify byte-for-byte decryption in memory and exact on-disk ciphertext readback. It never modifies live routing or stops services. 103 local tests passed, including 9 portable recovery tests. Actual live capture and independent-machine validation remain to be performed.
+
+On the source VPS, using the pinned scripts together:
+
+```sh
+python3 -B portable_recovery.py create
+```
+
+The printed paths identify `recovery-private.pem`, `recovery-public.pem` and `snapshot.json`. Copy the private key and encrypted snapshot off the original cloud onto independently controlled storage, keep them private (prefer separate protected storage for the private key), and check the snapshot digest. **The private key is an unencrypted bearer credential protected by file permissions; anyone who obtains it and a snapshot can recover the archived credentials.** Never publish it or paste it into a chat. No memorized recovery password is required when using this saved key file. Keep redundant private copies. The public key alone is harmless, and can encrypt future snapshots; it does not decrypt them.
+
+Alternatively create the key pair directly on an independently controlled machine using `keygen --directory /absolute/private/directory`, copy only the public key to the source, and run `capture --public-key /absolute/path/recovery-public.pem --output /absolute/private/directory/snapshot.json`. Repeat with a new immutable filename to avoid overwriting the previous valid snapshot. On an independent machine (not the project being deleted), copy the two needed scripts and both the private key and encrypted snapshot into a private directory with files mode 0600. Verify:
+
+```sh
+python3 -B portable_recovery.py check --private-key /absolute/path/recovery-private.pem --snapshot /absolute/path/snapshot.json
+```
+
+A successful check proves decryption and structural validation of the captured data only, not a live restored deployment. No live restore, automatic external backup or encrypted backup upload is enabled by this release. An independently controlled storage destination and authorized transport must be chosen before setting up scheduled off-host backup. Retain the old VPS until off-host readback, test restoration, existing router domain endpoint compatibility, independent collector availability, and migration/cutover are verified. Do not put private keys or real router data in this public source repository.
