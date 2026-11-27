@@ -1,0 +1,120 @@
+import base64
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from cryptography.hazmat.primitives.asymmetric import rsa
+import recovery_snapshot as r
+
+
+def key(byte):
+    return base64.b64encode(bytes([byte])*32).decode()
+
+
+def fixture(root):
+    files={
+        r.K: (key(1)+'\n').encode(),
+        'etc/genius-auto-vpn-r18/monitor.key':b'x'*32,
+        r.V+'vault.key':b'y'*32,
+        r.V+'fleet.json':json.dumps({'schema':1,'rows':[{'slot':2,'name':'example',
+                          'secret':'f'*64,'control':'active'}]}).encode(),
+        r.C: ('genius-r70-2 genius-r70 "'+'f'*64+'" 10.253.247.2\n').encode(),
+        r.S+'sources.json':b'{}',
+    }
+    journal=r.A+'r55-fleet/'+'a'*64+'/r49-stage.json'
+    files[journal]=b'{}'
+    for path, data in files.items():
+        p=root/path
+        p.parent.mkdir(parents=True,exist_ok=True)
+        p.write_bytes(data);p.chmod(0o600)
+    for path in (*r.LOCKS,journal.removesuffix('.json')+'.lock'):
+        p=root/path;p.parent.mkdir(parents=True,exist_ok=True);p.touch(mode=0o600)
+    for path in r.DBS:
+        p=root/path;p.parent.mkdir(parents=True,exist_ok=True)
+        with contextlib.closing(sqlite3.connect(p)) as c:
+            if path==r.P:
+                c.execute('CREATE TABLE reservations(name,ip,public_key)')
+                c.execute("INSERT INTO reservations VALUES ('example2','10.253.246.2',?)",(key(2),))
+                c.execute('CREATE TABLE retired(state)')
+            elif path==r.M:
+                c.execute('CREATE TABLE managed(name,ip,peer)')
+                c.execute("INSERT INTO managed VALUES ('example2','10.253.246.2',?)",(key(2),))
+            elif path==r.D:
+                c.execute('CREATE TABLE sessions(token)')
+                c.execute("INSERT INTO sessions VALUES ('session-secret')")
+            else:
+                c.execute('CREATE TABLE tx(n)')
+            c.commit()
+        p.chmod(0o600)
+
+
+class Recovery(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.root=Path(self.tmp.name)
+        fixture(self.root)
+    def tearDown(self):
+        self.tmp.cleanup()
+    def capture(self):
+        return r.capture(self.root,live=False)
+    def test_roundtrip(self):
+        files,counts=self.capture()
+        self.assertEqual(counts,{'v7_reservations':1,'v7_managed':1,'v6_active':1,'v6_reserved':1})
+        self.assertEqual(r.decode(r.encode(files)),files)
+        with contextlib.closing(r.db_from(files[r.D])) as c:
+            self.assertEqual(c.execute('SELECT count(*) FROM sessions').fetchone(),(0,))
+        with contextlib.closing(sqlite3.connect(self.root/r.D)) as c:
+            self.assertEqual(c.execute('SELECT count(*) FROM sessions').fetchone(),(1,))
+    def test_encryption_and_tamper(self):
+        files,_=self.capture()
+        k=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+        env=r.encrypt(files,k.public_key())
+        self.assertEqual(r.decrypt(env,lambda b:k.decrypt(b,r.OAEP)),files)
+        cipher=bytearray(base64.b64decode(env['cipher']))
+        cipher[-1]^=1
+        env['cipher']=base64.b64encode(cipher).decode()
+        with self.assertRaises(Exception):
+            r.decrypt(env,lambda b:k.decrypt(b,r.OAEP))
+    def test_chap_mismatch(self):
+        (self.root/r.C).write_text('invalid')
+        with self.assertRaisesRegex(r.Review,'CHAP_MISMATCH'):
+            self.capture()
+    def test_binding_mismatch(self):
+        with contextlib.closing(sqlite3.connect(self.root/r.M)) as c:
+            c.execute("UPDATE managed SET ip='10.253.246.3'");c.commit()
+        with self.assertRaisesRegex(r.Review,'MANAGED_BINDING'):
+            self.capture()
+    def test_pending_retire(self):
+        with contextlib.closing(sqlite3.connect(self.root/r.P)) as c:
+            c.execute("INSERT INTO retired VALUES ('PENDING')");c.commit()
+        with self.assertRaisesRegex(r.Review,'RETIREMENT_PENDING'):
+            self.capture()
+    def test_symbolic_link(self):
+        p=self.root/r.K
+        p.unlink();p.symlink_to('/dev/null')
+        with self.assertRaisesRegex(r.Review,'SYMLINK'):
+            self.capture()
+    def test_busy(self):
+        with (self.root/r.LOCKS[0]).open('rb') as f:
+            fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError):
+                self.capture()
+    def test_unlisted_path(self):
+        files,_=self.capture()
+        files['etc/shadow']=b'x'
+        with self.assertRaisesRegex(r.Review,'FILE_SET'):
+            r.encode(files)
+    def test_wal(self):
+        with contextlib.closing(sqlite3.connect(self.root/r.P)) as c:
+            c.execute('PRAGMA journal_mode=WAL')
+            c.execute("INSERT INTO reservations VALUES ('wal-peer','10.253.246.3',?)",(key(3),))
+            c.commit()
+            files,counts=self.capture()
+        self.assertEqual(counts['v7_reservations'],2)
+
+if __name__=='__main__':
+    unittest.main()
