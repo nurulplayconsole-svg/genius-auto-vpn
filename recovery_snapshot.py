@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import random
 import sqlite3
 import stat
 import subprocess
@@ -47,6 +48,21 @@ LEDGER = 'var/lib/genius-r73-telemetry/ledger.json'
 
 class Review(Exception):
     pass
+
+
+class Busy(BlockingIOError):
+    """A known live writer holds a lock. Do not expose peer identifiers."""
+    def __init__(self, category):
+        super().__init__(category)
+        self.category=category
+
+
+def lock_category(name):
+    if name==LOCKS[0]: return 'V6_FLEET'
+    if name==LOCKS[1]: return 'V7_MONITOR'
+    if name==LOCKS[2]: return 'V7_STAGE_DB'
+    if name==LOCKS[3]: return 'API_SOURCE_REGISTRY'
+    return 'V7_ROUTER_JOURNAL'
 
 
 def need(ok, reason):
@@ -111,7 +127,10 @@ def acquire(lockpath, root, stack):
     fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     stack.callback(os.close, fd)
     need(stat.S_ISREG(os.fstat(fd).st_mode), 'LOCK_SHAPE')
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Busy(lock_category(lockpath)) from None
 
 
 def copy_db(c):
@@ -300,20 +319,57 @@ def decrypt(envelope, unwrap):
     return decode(AESGCM(key).decrypt(nonce,base64.b64decode(envelope['cipher'],validate=True),AAD))
 
 
+TRANSIENT_REVIEWS=frozenset(('FILE_CHANGED','FILE_REPLACED','SQLITE_CHANGED',
+                            'STATE_CHANGED','INVENTORY_CHANGED','SQLITE_BACKUP_TIMEOUT'))
+
+
+def capture_retry(wait_seconds=180, collect=None, log=None):
+    """Retry only transient conflicts, with all locks released between attempts."""
+    need(0<=wait_seconds<=600,'WAIT_LIMIT')
+    collect=capture if collect is None else collect
+    log=(lambda msg:print(msg,flush=True)) if log is None else log
+    started=time.monotonic()
+    deadline=started+wait_seconds
+    last_log=started-15
+    seen={}
+    tries=0
+    while True:
+        tries+=1
+        try:
+            result=collect()
+            log('R81_CAPTURE_ATTEMPTS='+str(tries))
+            return result
+        except Busy as e:
+            reason='LOCK_'+e.category
+        except BlockingIOError:
+            reason='LOCK_OTHER'
+        except Review as e:
+            if str(e) not in TRANSIENT_REVIEWS:
+                raise
+            reason=str(e)
+        # ExitStack in capture() has now released every lock and DB handle.
+        seen[reason]=seen.get(reason,0)+1
+        now=time.monotonic()
+        if now-last_log>=15:
+            log('R81_CAPTURE_WAIT='+json.dumps({'elapsed':int(now-started),'attempts':tries,
+                                                'last':reason,'conflicts':seen},
+                                               separators=(',',':')))
+            last_log=now
+        if now>=deadline:
+            log('R81_CAPTURE_CONFLICTS='+json.dumps(seen,separators=(',',':')))
+            raise Review('BUSY_RETRY_LATER')
+        time.sleep(min(deadline-now,random.uniform(0.20,0.65)))
+
+
 def main():
     os.umask(0o077)
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--check',action='store_true',required=True)
-    p.parse_args()
+    p.add_argument('--wait-seconds',type=int,default=180)
+    args=p.parse_args()
+    need(0<=args.wait_seconds<=600,'WAIT_LIMIT')
     need(os.geteuid()==0,'ROOT_REQUIRED')
-    for attempt in range(8):
-        try:
-            files,counts=capture()
-            break
-        except BlockingIOError:
-            if attempt==7:
-                raise Review('BUSY_RETRY_LATER')
-            time.sleep(1)
+    files,counts=capture_retry(wait_seconds=args.wait_seconds)
     key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
     envelope=encrypt(files,key.public_key())
     recovered=decrypt(envelope,lambda b:key.decrypt(b,OAEP))

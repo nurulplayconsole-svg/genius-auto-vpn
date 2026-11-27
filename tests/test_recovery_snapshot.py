@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from cryptography.hazmat.primitives.asymmetric import rsa
 import recovery_snapshot as r
 
@@ -103,6 +104,33 @@ class Recovery(unittest.TestCase):
             fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
             with self.assertRaises(BlockingIOError):
                 self.capture()
+    def test_busy_late_lock_releases_earlier_locks(self):
+        with (self.root/r.LOCKS[2]).open('rb') as f:
+            fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with self.assertRaises(r.Busy) as e:
+                self.capture()
+            self.assertEqual(e.exception.category,'V7_STAGE_DB')
+            for n in r.LOCKS[:2]:
+                with (self.root/n).open('rb') as earlier:
+                    fcntl.flock(earlier,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    def test_retry_after_conflict(self):
+        log=[]
+        with patch.object(r.time,'sleep'),patch.object(r.random,'uniform',return_value=.2):
+            with patch.object(r,'capture',side_effect=[r.Busy('V6_FLEET'),r.Review('SQLITE_CHANGED'),('files','counts')]):
+                self.assertEqual(r.capture_retry(180,log=log.append),('files','counts'))
+        self.assertIn('R81_CAPTURE_ATTEMPTS=3',log)
+        self.assertIn('LOCK_V6_FLEET',log[0])
+    def test_timeout_reports_category(self):
+        log=[]
+        with self.assertRaisesRegex(r.Review,'BUSY_RETRY_LATER'):
+            r.capture_retry(0,collect=lambda: (_ for _ in ()).throw(r.Busy('V7_ROUTER_JOURNAL')),log=log.append)
+        self.assertIn('LOCK_V7_ROUTER_JOURNAL',log[-1])
+    def test_fatal_does_not_retry(self):
+        with patch.object(r,'capture',side_effect=r.Review('CHAP_MISMATCH')) as c:
+            with self.assertRaisesRegex(r.Review,'CHAP_MISMATCH'):
+                r.capture_retry(180,log=lambda _:None)
+            self.assertEqual(c.call_count,1)
+
     def test_unlisted_path(self):
         files,_=self.capture()
         files['etc/shadow']=b'x'
