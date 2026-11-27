@@ -5,6 +5,8 @@ from pathlib import Path
 from urllib.parse import urljoin
 import base_feed as base
 import source_config as cfg
+import collector_bridge as bridge
+COLLECTOR_MODE="__R81_COLLECTOR_MODE__"
 LIMIT=2*1024*1024
 MAX_AGE=35*60
 CACHE=Path('/var/lib/genius-auto-vpn-r46/r79-cache.json')
@@ -248,6 +250,15 @@ def compile_all(registry,cache,results,now):
 
 def isolated_attempt(row):
     try:
+        # Exact configured native source only. The trusted parent performs the
+        # private object read; the unprivileged parser never receives a token.
+        if cfg.native_key(row)=='collector' and COLLECTOR_MODE=='gcs-private-relay':
+            raw=bridge.download(row['url'])
+            proc=subprocess.run([sys.executable,'-B',str(Path(__file__).resolve()),'--collector-doc'],
+                input=raw,capture_output=True,timeout=18,check=True,
+                user='nobody',group='nogroup',extra_groups=[])
+            require(len(proc.stdout)<=512000,'FETCH_RESULT_LIMIT')
+            return json.loads(proc.stdout)
         proc=subprocess.run([sys.executable,'-B',str(Path(__file__).resolve()),'--one'],
             input=json.dumps(row),text=True,capture_output=True,
             timeout=55 if cfg.native_key(row) else 18,check=True,
@@ -258,7 +269,15 @@ def isolated_attempt(row):
         return {'ok':False,'reason':type(e).__name__}
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--output');p.add_argument('--one',action='store_true');a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--output');p.add_argument('--one',action='store_true');p.add_argument('--collector-doc',action='store_true');a=p.parse_args()
+    if a.collector_doc:
+        require(not a.one and not a.output,'INVALID_ARGUMENTS')
+        try:
+            raw=sys.stdin.buffer.read(bridge.LIMIT+1)
+            result=native_result('collector',bridge.unwrap(raw),dt.datetime.now(dt.timezone.utc))
+        except Exception as e:
+            code=str(e);result={'ok':False,'reason':code if re.fullmatch(r'[A-Z][A-Z0-9_]{0,80}',code) else type(e).__name__}
+        print(json.dumps(result));return
     if a.one:
         require(not a.output,'INVALID_ARGUMENTS')
         row=cfg.validate_row(json.load(sys.stdin));print(json.dumps(attempt_any(row)));return

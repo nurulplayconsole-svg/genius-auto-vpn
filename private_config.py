@@ -73,8 +73,8 @@ def from_file(path):
 
 
 def validate(d):
-    if (not isinstance(d,dict) or set(d)!={"schema","owner_phone","collector_url"} or d["schema"]!=1
+    if (not isinstance(d,dict) or (not {"schema","owner_phone","collector_url"}<=set(d) or not set(d)<={"schema","owner_phone","collector_url","collector_mode"}) or d["schema"]!=1
             or not isinstance(d["owner_phone"],str) or not re.fullmatch(r"[0-9]{8}",d["owner_phone"])
-            or not isinstance(d["collector_url"],str)):
+            or not isinstance(d["collector_url"],str) or d.get("collector_mode","https") not in ("https","gcs-private-relay")):
         raise ValueError("PRIVATE_CONFIG_SCHEMA")
     return d

@@ -120,6 +120,7 @@
   "opt/genius-l2tp-r70/sync71.py": "16cee034b284ccb90826e00b4cff1b8555d457488ce5174f3dd5dd9a296f0741",
   "opt/genius-r73-telemetry/telemetry73.py": "c7f82b77f1d43581a8001c5b501bcf74d51921226eee958937c47b7e89b4ac6f",
   "opt/genius-r79-sources/base_feed.py": "0170d4814214f8a7456712ec5e8f183e55dcc75efb9cf382ccc0049aa6619c79",
-  "opt/genius-r79-sources/feeds79.py": "0e2d88f45597326a49901978467c7218ede6b8a601dea5ba22b42620c1e4183c",
+  "opt/genius-r79-sources/collector_bridge.py": "15b967503c325f1acff017ea1514fd581d909a86c69b0649c4a8f127ea95ff35",
+  "opt/genius-r79-sources/feeds79.py": "539999578df73f630ab331b567844918749a98124386f514433d76f6761a20e9",
   "opt/genius-r79-sources/source_config.py": "c875e5410c829b6824e8d515d4facb398b461df6f0b613c7e993fdd05c7bddd7"
 }

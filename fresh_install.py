@@ -137,6 +137,7 @@ def probe(config):
         aaaa=[]
     require(not aaaa,"DOMAIN_AAAA_NOT_SUPPORTED")
     p["collector_url"]=render.collector_url(config["collector_url"],p["public_ipv4"])
+    p["collector_mode"]=config.get("collector_mode","https")
     from urllib.parse import urlsplit
     collector_ips={x[4][0] for x in socket.getaddrinfo(urlsplit(p["collector_url"]).hostname,443,socket.AF_INET,socket.SOCK_STREAM)}
     require(bool(collector_ips) and p["public_ipv4"] not in collector_ips and p["local_ipv4"] not in collector_ips

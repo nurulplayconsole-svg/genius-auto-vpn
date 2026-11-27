@@ -18,6 +18,7 @@ MARKERS = {
     "__R81_LOCAL_IPV4__": "local_ipv4",
     "__R81_WAN_GATEWAY__": "wan_gateway",
     "__R81_COLLECTOR_URL__": "collector_url",
+    "__R81_COLLECTOR_MODE__": "collector_mode",
     "__R81_OWNER__": "owner",
 }
 
@@ -53,6 +54,13 @@ def validate_settings(settings):
     if not NAME.fullmatch(d.get("owner","")):
         raise ValueError("ADMIN_USERNAME")
     d["collector_url"]=collector_url(d["collector_url"],str(public))
+    d["collector_mode"]=d.get("collector_mode","https")
+    if d["collector_mode"] not in ("https","gcs-private-relay"):
+        raise ValueError("COLLECTOR_MODE")
+    if d["collector_mode"]=="gcs-private-relay":
+        p=urlsplit(d["collector_url"])
+        if p.netloc!="storage.googleapis.com" or not re.fullmatch(r"/[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]/[A-Za-z0-9_./-]{1,240}",p.path) or any(x in ("",".","..") for x in p.path[1:].split("/")):
+            raise ValueError("COLLECTOR_GCS_URL")
     return d
 
 

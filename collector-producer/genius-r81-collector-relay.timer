@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh private collector relay every minute
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=1s
+Unit=genius-r81-collector-relay.service
+[Install]
+WantedBy=timers.target
