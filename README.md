@@ -28,7 +28,7 @@ The setup requests local mobile-number confirmation after private IAM authorizat
 python3 -B -m unittest discover -s tests -v
 ```
 
-61 local tests passed, including full payload rendering, source tamper detection, endpoint settings, manifest validation, host/ACME templates and mocked private IAM retrieval. These tests do not prove a running Ubuntu/VPN deployment.
+69 local tests passed, including full payload rendering, source tamper detection, endpoint settings, manifest validation, host/ACME templates and mocked private IAM retrieval. These tests do not prove a running Ubuntu/VPN deployment.
 
 ## Private settings and provider prerequisites
 
@@ -50,3 +50,5 @@ No live server, RouterOS configuration, DNS record, cloud firewall, key or live 
 ## Existing R80 Collector domain migration
 
 `collector_domain_check.py` is a read-only live check for the existing R80 server. It attests the known R80 source, checks the new HTTPS domain as the actual unprivileged fetch user, compares both native parser results and checks the current source/cache identity. It does not edit the registry or restart anything. The later migration must preserve the native adapter and safe caching; editing only the URL through R80's generic UI is not equivalent.
+
+`collector_domain_migrate.py --apply` performs that live migration only on the attested R80 baseline. It rechecks old/new native feed equality and exact current cached rows, locks out competing installers, lets an in-flight refresh finish, briefly pauses the web services, takes a root-only backup, changes the two registry adapters and the native Collector fetch URL, and changes only the registry URL/revision and corresponding cache fingerprint. It preserves the existing source ID, all other sources, cached data and last-success timestamp. It never writes the active policy, firewall, router or VPN configuration. A failed pre-commit write or web-health check restores the old files if there is no unexpected external drift. It then resumes the feed timer and waits for an ordinary refresh externally; a post-commit timer-start failure is a review condition, not permission to restore stale state. The live source migration remains unverified until the user runs this script and observes the subsequent normal sync.
