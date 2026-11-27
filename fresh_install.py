@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """R81 fresh deployment candidate. Use --plan or --apply-test on a disposable VPS.
 
-No execution on current or migrated workloads. No existing registry restore.
+No execution on current or migrated workloads. Restore test starts management only.
 No unqualified FastTrack. A working all-source policy and trusted TLS are
 required before the panel is exposed. GCE provider ingress remains a separate
 one-time provisioning prerequisite.
@@ -186,11 +186,16 @@ def apt():
     say("R81_PACKAGES=PASS")
 
 
-def perimeter_text(wan):
+def perimeter_text(wan,management_only=False):
     # The fresh VM gate is deliberately restrictive on forwarding and leaves
     # all unrelated input (including the administrator's SSH) untouched. Its
     # public listener rules do not purport to override other base chains.
     require(re.fullmatch(r"[A-Za-z0-9_.-]{1,15}",wan),"WAN")
+    forwards = "" if management_only else f'''  iifname "g-auto-v7" oifname "{wan}" meta nfproto ipv4 accept
+  iifname "{wan}" oifname "g-auto-v7" meta nfproto ipv4 accept
+  iifname "ppp*" oifname "{wan}" meta nfproto ipv4 accept
+  iifname "{wan}" oifname "ppp*" meta nfproto ipv4 accept
+'''
     return f"""table inet genius_r81_perimeter {{
  chain input {{
   type filter hook input priority filter + 10; policy accept;
@@ -200,17 +205,13 @@ def perimeter_text(wan):
  }}
  chain forward {{
   type filter hook forward priority filter + 10; policy drop;
-  iifname "g-auto-v7" oifname "{wan}" meta nfproto ipv4 accept
-  iifname "{wan}" oifname "g-auto-v7" meta nfproto ipv4 accept
-  iifname "ppp*" oifname "{wan}" meta nfproto ipv4 accept
-  iifname "{wan}" oifname "ppp*" meta nfproto ipv4 accept
- }}
+{forwards} }}
 }}
 """
 
 
-def install_perimeter(p):
-    new(CONF/"perimeter.nft",perimeter_text(p["wan"]))
+def install_perimeter(p,management_only=False):
+    new(CONF/"perimeter.nft",perimeter_text(p["wan"],management_only))
     unit="""[Unit]
 Description=GENIUS R81 standalone perimeter
 After=network-online.target nftables.service
@@ -286,12 +287,26 @@ def seed_state(owner,password):
     return token
 
 
+def check_policy_report(registry, report, policy):
+    expected={x["id"]:("OK" if x["enabled"] else "DISABLED") for x in registry["rows"]}
+    rows=report["rows"]
+    require(expected and any(x=="OK" for x in expected.values()) and
+            len(rows)==len(expected) and {x["id"]:x["status"] for x in rows}==expected,
+            "CONFIGURED_SOURCES_NOT_READY")
+    require(report["revision"]==registry["revision"] and
+            report["policy_revision"]==policy["policy_sha256"] and
+            report["prefixes"]==policy["prefix_count"],"FEED_POLICY_BINDING")
+    require(0<=time.time()-report["updated"]<=120,"FEED_REPORT_STALE")
+
+
 def initial_policy():
     cmd("systemctl","start",FEED,timeout=300)
+    registry=json.loads(Path("/var/lib/genius-r79-sources/config/sources.json").read_text())
     d=json.loads(REPORT.read_text())
-    require(len(d["rows"])==3 and all(x["status"]=="OK" for x in d["rows"]),"THREE_SOURCES_NOT_READY")
+    policy=json.loads(POLICY.read_text())
+    check_policy_report(registry,d,policy)
     cmd(sys.executable,"-B","/opt/genius-auto-vpn-r55/policy_snapshot.py",str(POLICY))
-    say("R81_THREE_FEEDS=PASS")
+    say("R81_CONFIGURED_FEEDS=PASS")
 
 
 def configure_tls(token,p):
@@ -350,21 +365,84 @@ def rollback(previous):
     if MARK.exists():replace_owned(MARK,"REVIEW_DO_NOT_RERUN\n")
 
 
-def apply(p,stage,owner,password):
+RESTORE_UNITS=tuple(x for x in UNITS if x not in (V6_ROUTE,V7_ROUTE,RECOVERY,GATE))
+
+
+def validate_registry_at(stage):
+    # The rendered native/generic source adapter has no fetch side effects
+    # when validating an in-memory registry document.
+    import importlib.util
+    spec=importlib.util.spec_from_file_location("r81_rendered_registry",
+        stage/"opt/genius-r79-sources/source_config.py")
+    module=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.validate
+
+
+def verify_restored_management(p,files):
+    import recovery_snapshot as snapshot
+    expected,counts=snapshot.validate(files)
+    snapshot.wg_check(files,expected)
+    # The v6 worker independently checks its stored CHAP mapping. Do not
+    # restart or write to an active router during this verification.
+    cmd(sys.executable,"-B","-c","import fleet as f;f.ready_secrets(f.load());f.attest()",cwd="/opt/genius-l2tp-r70")
+    for unit in RESTORE_UNITS:
+        require(active(unit),"RESTORE_MANAGEMENT_UNIT")
+    require(not any(active(x) for x in (V7_ROUTE,V6_ROUTE,RECOVERY,GATE)),
+            "RESTORE_ROUTING_CLOSURE")
+    require(Path("/proc/sys/net/ipv4/ip_forward").read_text().strip()=="0","RESTORE_FORWARDING_CLOSURE")
+    firewall=json.loads(cmd("nft","-j","list","chain","inet","genius_r81_perimeter","forward"))
+    objects=firewall["nftables"]
+    chains=[x["chain"] for x in objects if "chain" in x]
+    require(len(chains)==1 and chains[0]["policy"]=="drop"
+            and not any("rule" in x for x in objects),"RESTORE_PERIMETER_CLOSED")
+    out=cmd("curl","--noproxy","*","--fail","--silent","--show-error","--max-time","10",
+        "--resolve",f"{h.DOMAIN}:443:{p['local_ipv4']}","https://"+h.DOMAIN+"/login")
+    require(b"password" in out.lower(),"PANEL_LOGIN_PAGE")
+    say("R81_RESTORED_MANAGEMENT_COUNTS="+json.dumps(counts,sort_keys=True))
+
+
+def apply(p,stage,owner,password,restore_files=None):
+    restoring=restore_files is not None
+    if restoring:
+        import restore_materialize as materialize
+        import restore_state as restore
+        validator=validate_registry_at(stage)
+        restore.plan(restore_files,validator)
     previous=Path("/proc/sys/net/ipv4/ip_forward").read_text().strip()
     require(previous=="0","FORWARDING_ALREADY_ENABLED")
     old_umask=os.umask(0o077)
-    mkdir(CONF);new(MARK,"INSTALLING_TEST\n")
+    mkdir(CONF);new(MARK,materialize.MARK_VALUE if restoring else "INSTALLING_TEST\n")
     try:
         apt()
         require(not json.loads(cmd("nft","-j","list","tables"))["nftables"][1:],"EXISTING_FIREWALL_AFTER_APT")
-        copy_runtime(stage);install_perimeter(p)
+        copy_runtime(stage);install_perimeter(p,management_only=restoring)
         cmd("systemctl","daemon-reload")
         start(PERIMETER)
-        cmd("sysctl","-w","net.ipv4.ip_forward=1")
+        if not restoring:
+            cmd("sysctl","-w","net.ipv4.ip_forward=1")
         token=seed_state(owner,password)
         del password
+        if restoring:
+            u=pwd.getpwnam(ACCOUNT)
+            require(not any(active(x) for x in UNITS if x!=PERIMETER),"RESTORE_WORKER_STARTED")
+            result=materialize.materialize(Path("/"),restore_files,u.pw_uid,u.pw_gid,validator)
+            replace_owned(CONF/"fresh-lineage","R81_RESTORED_MANAGEMENT_ONLY\n")
+            say("R81_RESTORE_MATERIALIZED="+json.dumps(result,sort_keys=True))
         initial_policy()
+        if restoring:
+            # Intentionally no customer routing, no gate socket, no recovery
+            # timer. Qualification and explicit cutover are separate phases.
+            for unit in (WG,BROKER,V6,V6_SOCKET,V6_REFRESH,V6_MONITOR,FEED_TIMER,MONITOR,TELEMETRY,BACK):
+                start(unit)
+            configure_tls(token,p)
+            verify_restored_management(p,restore_files)
+            cmd("systemctl","enable",*RESTORE_UNITS,timeout=120)
+            replace_owned(MARK,"CANDIDATE_RESTORED_MANAGEMENT_TEST_PASS\n")
+            say("CUSTOMER_ROUTING=DISABLED")
+            say("FASTTRACK=DISABLED")
+            say("RESULT=R81_RESTORED_MANAGEMENT_CANDIDATE_PASS")
+            return
         start(WG);start(BROKER);start(GATE);start(RECOVERY)
         start(V6);start(V6_SOCKET);start(V6_REFRESH);start(V6_MONITOR)
         start(FEED_TIMER);start(MONITOR)
