@@ -1,0 +1,24 @@
+[Unit]
+Description=GENIUS automatic three-API router route synchronization
+After=network-online.target genius-auto-vpn-r8-v7.service
+Wants=network-online.target genius-r41-recovery.timer
+After=genius-r41-recovery.timer genius-auto-vpn-r15-broker.service genius-r70-l2tp.service genius-auto-vpn-r46-feed.service
+Requires=genius-auto-vpn-r8-v7.service genius-auto-vpn-r15-broker.service
+StartLimitIntervalSec=180
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -B /opt/genius-auto-vpn-r55/production_daemon.py run
+ExecStopPost=/usr/bin/python3 -B /opt/genius-auto-vpn-r55/production_daemon.py close
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=90
+KillMode=control-group
+# Environment omitted; reconstruct explicitly
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=GENIUS AUTO VPN R8 isolated WireGuard foundation (no peers)
+After=network-online.target nftables.service
+Wants=network-online.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=genius-auto-vpn-r8
+RuntimeDirectoryMode=0700
+ExecStart=/bin/bash /opt/genius-auto-vpn-r8/runtime.sh start
+ExecStop=/bin/bash /opt/genius-auto-vpn-r8/runtime.sh stop
+[Install]
+WantedBy=multi-user.target

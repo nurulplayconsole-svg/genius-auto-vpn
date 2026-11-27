@@ -112,6 +112,7 @@ def host_settings(defaults, addresses, dns_answers, routes, listeners,
         require(port not in REQUIRED_PORTS.get(proto, ()), "REQUIRED_PORT_IN_USE")
     return {
         "domain": DOMAIN, "public_ipv4": str(public), "wan": wan,
+        "wan_gateway": route.get("gateway"),
         "local_ipv4": str(local), "endpoint_status": endpoint_status,
         "panel_url": "https://" + DOMAIN,
         "v7": {"pool": str(POOLS[0]), "gateway": "10.253.246.1", "udp": 51826},
@@ -162,7 +163,7 @@ def cmd(*args):
         raise PreflightError("HOST_PROBE_FAILED:" + args[0]) from None
 
 
-def probe():
+def probe(observed_public=None):
     try:
         dns = {a[4][0] for a in socket.getaddrinfo(DOMAIN, None, socket.AF_INET)}
     except OSError:
@@ -175,6 +176,7 @@ def probe():
         parse_listeners(cmd("ss", "-H", "-lntu")),
         os_values(Path("/etc/os-release").read_text()),
         [p for p in BLOCKING_PATHS if os.path.lexists(p)],
+        observed_public=observed_public,
     )
 
 

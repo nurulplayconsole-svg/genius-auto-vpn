@@ -1,0 +1,11 @@
+[Unit]
+Description=GENIUS R70 private L2TP fleet enrollment socket
+[Socket]
+ListenStream=/run/genius-r70-v6.sock
+SocketUser=root
+SocketGroup=geniusautovpn5
+SocketMode=0660
+RemoveOnStop=yes
+Service=genius-r70-v6.service
+[Install]
+WantedBy=sockets.target

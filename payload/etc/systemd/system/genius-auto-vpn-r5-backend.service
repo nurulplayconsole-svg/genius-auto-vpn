@@ -1,0 +1,18 @@
+[Unit]
+Description=GENIUS Auto VPN R5 review backend
+After=network.target
+[Service]
+User=geniusautovpn5
+Group=geniusautovpn5
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/genius-auto-vpn-r5-admin
+LoadCredential=proxy-token:/etc/genius-auto-vpn-r5-admin/proxy-token
+ExecStart=/usr/bin/python3 /opt/genius-auto-vpn-r5-admin/admin_panel.py serve --db /var/lib/genius-auto-vpn-r5-admin/admin.sqlite3 --host bgp.geniusapps.store --proxy-file %d/proxy-token
+Restart=on-failure
+RestartSec=2
+[Install]
+WantedBy=multi-user.target

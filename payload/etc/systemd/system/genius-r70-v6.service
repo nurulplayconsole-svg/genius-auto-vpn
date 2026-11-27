@@ -1,0 +1,18 @@
+[Unit]
+Description=GENIUS R70 owner-only L2TP enrollment broker
+Requires=genius-r70-v6.socket genius-r70-l2tp.service
+After=genius-r70-v6.socket genius-r70-l2tp.service
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B /opt/genius-l2tp-r70/broker.py
+User=root
+Group=root
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/etc/genius-l2tp-r70 /var/lib/genius-l2tp-r70
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+Restart=on-failure
+RestartSec=2

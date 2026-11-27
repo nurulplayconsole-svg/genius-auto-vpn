@@ -1,0 +1,8 @@
+[Unit]
+Description=GENIUS R70 PPP management binding timer
+[Timer]
+OnBootSec=5s
+OnUnitInactiveSec=5s
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

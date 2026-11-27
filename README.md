@@ -1,23 +1,10 @@
-# GENIUS AUTO VPN — R81 standalone installer development
+# GENIUS AUTO VPN — R81 standalone installer candidate
 
-**Development checkpoint. Not a production installer.** Do not run this on an operating router-management server.
+**Development checkpoint, not a production release.** Do not run this against an existing deployment. Do not use this repository as a dead-server recovery backup: it contains source code, not your encrypted registry or keys.
 
-Goal: reproduce the current R80 v6/v7 routing panel on a clean Ubuntu 24.04 VPS, independently of the Mobile VPN system, with the permanent domain `bgp.geniusapps.store`.
+This candidate packages the current R80 router management and selected-destination routing source, with the permanent domain `bgp.geniusapps.store`. It removes the unrelated Mobile VPN host rules and uses the same private IPv4 pools.
 
-## Current implementation
-
-- `host_preflight.py`: read-only detection of WAN interface, local address, DNS IPv4, conflicting routes/ports and an existing deployment. A NAT address is not accepted as verified solely from DNS.
-- `panel_config.py`: renders a dedicated ACME-only HTTP bootstrap and HTTPS reverse proxy. The backend stays on loopback port 18645. New administrator name/password and per-install proxy credential; no OTP. Certbot webroot command and renewal hook templates (not executed by these functions).
-- `install_gate.py`: exact, local Qatar mobile-number confirmation **after independent authenticated access to private configuration**. No real number, private config, access token, low-entropy phone hash or recovery key is in this repository. The number is a confirmation, not sufficient authentication to recover router credentials.
-- `tests/`: 29 unit tests passed, plus a successful rendering/compile check of the captured R80 admin source.
-
-Run the development tests with Python 3:
-
-```sh
-python3 -B -m unittest discover -s tests -v
-```
-
-## Deployment contract
+## Components and current state
 
 | Component | Setting |
 |---|---|
@@ -26,20 +13,36 @@ python3 -B -m unittest discover -s tests -v
 | WireGuard v7 | UDP 51826; 10.253.246.0/24 |
 | Plain L2TP v6 | UDP 1701; 10.253.247.0/24 |
 | Router API | TCP 8728 over private tunnel only |
-| Automatic routing | Existing selected-destination R80 behavior |
-| FastTrack | Guarded directional software fastpath only after qualification; otherwise normal routing |
-| Mobile VPN | Independent, not installed by this package |
+| Automatic routing | Existing R80 selected-destination routing and unified API registry |
+| Live dashboard | R73/R74 telemetry and R80 UI |
+| FastTrack | Normal path until isolated, kernel-specific safety qualification succeeds |
+| Mobile VPN | Independent, not installed |
 
-Plain L2TP and plain RouterOS API do not encrypt customer traffic or API credentials. Do not expose TCP 8728 publicly. The host and the VPS provider's separate firewall must both permit the required public ports. The user changes DNS when moving servers. Certificate issuance must validate the new host, and renewal must be tested; no invented email address is used.
+`payload/` contains 123 checked runtime templates (and a SHA-256 manifest). `render_payload.py` validates the manifest, renders the actual WAN/IP/user and independent collector URL, compiles Python files and generates the closed WireGuard guard and gate fingerprint (125 rendered files). `fresh_install.py` implements a candidate empty-fleet deployment, including packages, systemd units, private state, individual server keys, seed admin, three feeds, host guard, and ACME bootstrap and certificate renewal. There is no production apply mode.
 
-## Remaining production release gates
+The setup requests local mobile-number confirmation after private IAM authorization, and a new administrator username/password (minimum six characters; longer recommended). No OTP. The number is not a secure recovery credential; neither the actual number, backup credentials, tunnel keys, router registrations nor cloud tokens are included here.
 
-1. Package and attest the complete sanitized R80 runtime, including shared broker/gate units, fresh schemas, file ownership, service ordering and fail-closed host guard initialization. The installed source capture is not a usable installer by itself.
-2. Replace host-specific IP/WAN assumptions and remove Mobile VPN dependencies. Verify both RouterOS versions' domain endpoint behavior; no live endpoint migration until successful independent tests and rollback planning.
-3. Identify and validate the independent collector URL so the three existing sources still work after loss of the old VPS. Do not silently omit the collector.
-4. Implement provider-specific firewall authorization, package installation, systemd boot activation and certificate issue/renewal; test on a disposable clean VPS.
-5. Run isolated kernel fastpath tests, confirm lease/revocation fencing, and validate fallback without disruption. Do not activate unsupported flow offload.
-6. Implement separately authorized off-host encrypted recovery of router registries, tunnel keys, API credentials and source configuration; exact local phone confirmation is not enough to authorize this recovery. Fresh install without recovery starts with an empty router fleet and the same IP pools.
-7. Verify reboot, new peer onboarding, automatic routing/withdrawal, dashboard telemetry, and call traffic with v6/v7 test routers. Only then publish a pinned, integrity-verified one-command release.
+## Tests
 
-No active service, router, DNS record, firewall, key or production backup is changed by this checkpoint.
+```sh
+python3 -B -m unittest discover -s tests -v
+```
+
+41 local tests passed, including full payload rendering, source tamper detection, endpoint settings, manifest validation, host/ACME templates and mocked private IAM retrieval. These tests do not prove a running Ubuntu/VPN deployment.
+
+## Private settings and provider prerequisites
+
+`private_config.py` supports a private GCS JSON object using the GCE VM's service-account identity, with only object-read permission, or a pre-provisioned root-only file. Schema: schema=1, owner_phone (eight digits as a string), collector_url (credential-free independent HTTPS feed). Do not commit this file. The bucket/object/service-account provisioning has not been performed. The collector previously ran on the original VPS, so an independently available endpoint of that service is required before all three sources can be restored. The fresh host and cloud firewall must both allow the four public ports. The candidate applies only its own host firewall, not cloud-provider rules.
+
+Plain L2TP and plain RouterOS API do not encrypt traffic or API credentials. Keep RouterOS API off the public WAN.
+
+## Production release gates
+
+- Provision private off-host recovery with authorized VM identity, including WireGuard server identity, peer mappings, L2TP credentials, API vaults, ownership journals and feed registry. Test a consistent restore without using the old VPS. This candidate currently initializes a new empty fleet.
+- Verify independent collector availability; validate all three source responses.
+- Test the fresh installer, systemd ordering, restart/reboot, actual certificate issuance/renewal, cloud firewall and rollback on a disposable Ubuntu 24.04 VPS. Do not point production DNS at an unqualified VPS.
+- Qualify v6 DNS-to-IP endpoint updates and v7 domain endpoint re-resolution, then separately plan and test the existing routers' endpoint changes. The generated v7 command uses the domain; v6 remains numeric pending validation.
+- Test actual v6/v7 onboarding, API writes, withdrawals, traffic counters, firewall gates, and call quality. Run the isolated directional fastpath safety suite on the target kernel; only attach if proven.
+- Publish a pinned, integrity-checked one-command production release only after these gates pass.
+
+No live server, RouterOS configuration, DNS record, cloud firewall, key or live backup was changed during this code checkpoint.

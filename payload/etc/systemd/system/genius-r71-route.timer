@@ -1,0 +1,9 @@
+[Unit]
+Description=GENIUS R71 automatic three-source v6 routing
+[Timer]
+OnBootSec=20s
+OnUnitInactiveSec=40s
+AccuracySec=1s
+Unit=genius-r71-route.service
+[Install]
+WantedBy=timers.target

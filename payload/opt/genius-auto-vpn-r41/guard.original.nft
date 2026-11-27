@@ -1,0 +1,7 @@
+add table inet genius_auto_vpn_r8
+add chain inet genius_auto_vpn_r8 input { type filter hook input priority -10; policy accept; }
+add rule inet genius_auto_vpn_r8 input iifname "g-auto-v7" ct state established,related return
+add rule inet genius_auto_vpn_r8 input iifname "g-auto-v7" drop
+add chain inet genius_auto_vpn_r8 forward { type filter hook forward priority -10; policy accept; }
+add rule inet genius_auto_vpn_r8 forward iifname "g-auto-v7" drop
+add rule inet genius_auto_vpn_r8 forward oifname "g-auto-v7" drop

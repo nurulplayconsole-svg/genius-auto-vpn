@@ -1,0 +1,20 @@
+[Unit]
+Description=GENIUS Auto VPN dedicated management-only enrollment broker
+After=genius-auto-vpn-r8-v7.service
+BindsTo=genius-auto-vpn-r8-v7.service
+PartOf=genius-auto-vpn-r8-v7.service
+[Service]
+Type=simple
+UMask=0077
+RuntimeDirectory=genius-auto-vpn-r15
+RuntimeDirectoryMode=0755
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/genius-auto-vpn-r8 /run/genius-auto-vpn-r15
+ExecStart=/usr/bin/python3 /opt/genius-auto-vpn-r8/enrollment_broker.py
+Restart=on-failure
+RestartSec=2
+[Install]
+WantedBy=multi-user.target

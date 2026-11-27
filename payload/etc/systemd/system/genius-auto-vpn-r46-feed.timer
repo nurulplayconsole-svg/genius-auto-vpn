@@ -1,0 +1,9 @@
+[Unit]
+Description=GENIUS R46 periodic feed refresh (no router changes)
+[Timer]
+OnBootSec=60s
+OnUnitInactiveSec=60s
+AccuracySec=1s
+Unit=genius-auto-vpn-r46-feed.service
+[Install]
+WantedBy=timers.target

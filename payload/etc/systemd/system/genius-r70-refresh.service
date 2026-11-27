@@ -1,0 +1,9 @@
+[Unit]
+Description=GENIUS R70 authenticated PPP management binding refresh
+After=genius-r70-l2tp.service
+Requires=genius-r70-l2tp.service
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -B /opt/genius-l2tp-r70/cli.py refresh
+TimeoutStartSec=20

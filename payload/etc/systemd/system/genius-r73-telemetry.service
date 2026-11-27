@@ -1,0 +1,22 @@
+[Unit]
+Description=GENIUS read-only local traffic and status telemetry
+After=network-online.target
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -B /opt/genius-r73-telemetry/telemetry73.py
+Restart=always
+RestartSec=4
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=/var/lib/genius-r73-telemetry
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+[Install]
+WantedBy=multi-user.target

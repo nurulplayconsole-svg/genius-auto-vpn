@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""R81 fresh deployment candidate. Use --plan or --apply-test on a disposable VPS.
+
+No execution on current or migrated workloads. No existing registry restore.
+No unqualified FastTrack. A working all-source policy and trusted TLS are
+required before the panel is exposed. GCE provider ingress remains a separate
+one-time provisioning prerequisite.
+"""
+import argparse
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+import host_preflight as h
+import install_gate as gate
+import panel_config as panel
+import private_config as private
+import render_payload as render
+
+HERE=Path(__file__).resolve().parent
+ACCOUNT="geniusautovpn5"
+CONF=Path("/etc/genius-r81")
+MARK=CONF/"install-state"
+WEB=Path("/etc/genius-auto-vpn-r5-admin")
+PACKAGES=("wireguard-tools","nftables","ppp","xl2tpd","nginx","certbot",
+          "python3-cryptography","curl","ca-certificates","iproute2",
+          "iputils-ping","openssl","conntrack")
+PERIMETER="genius-r81-perimeter.service"
+WG="genius-auto-vpn-r8-v7.service"
+BROKER="genius-auto-vpn-r15-broker.service"
+RECOVERY="genius-r41-recovery.timer"
+GATE="genius-r41-gate.socket"
+FEED="genius-auto-vpn-r46-feed.service"
+FEED_TIMER="genius-auto-vpn-r46-feed.timer"
+MONITOR="genius-auto-vpn-r18-monitor.timer"
+V6="genius-r70-l2tp.service"
+V6_SOCKET="genius-r70-v6.socket"
+V6_REFRESH="genius-r70-refresh.timer"
+V6_MONITOR="genius-r70-monitor.timer"
+V6_ROUTE="genius-r71-route.timer"
+V7_ROUTE="genius-auto-vpn-r55.service"
+BACK="genius-auto-vpn-r5-backend.service"
+HTTPS="genius-auto-vpn-r5-https.service"
+TELEMETRY="genius-r73-telemetry.service"
+UNITS=(PERIMETER, WG, BROKER,GATE,RECOVERY,FEED_TIMER,MONITOR,V6,V6_SOCKET,
+       V6_REFRESH,V6_MONITOR,V6_ROUTE,V7_ROUTE,BACK,HTTPS,TELEMETRY)
+STATE=Path("/var/lib/genius-l2tp-r70")
+POLICY=Path("/var/lib/genius-auto-vpn-r46/policy.json")
+REPORT=Path("/var/lib/genius-r79-sources/report/status.json")
+FORWARD=Path("/etc/sysctl.d/96-genius-r81-forward.conf")
+PPP="/opt/genius-l2tp-r70/cli.py"
+STARTED=[]
+
+
+class Review(RuntimeError): pass
+
+
+def require(x,reason):
+    if not x:raise Review(reason)
+
+
+def cmd(*args, data=None,timeout=60,stdin=False,cwd=None,env=None):
+    # Stdin may contain credentials. Never log arguments or child output.
+    inp={"input":data} if data is not None else {"stdin":None if stdin else subprocess.DEVNULL}
+    result=subprocess.run(args, **inp, capture_output=True,timeout=timeout,cwd=cwd,env=env)
+    if result.returncode:raise Review("COMMAND_FAILED_"+Path(args[0]).name.upper().replace("-","_"))
+    return result.stdout
+
+
+def say(s):print(s,flush=True)
+
+
+def active(unit):
+    return subprocess.run(["systemctl","is-active","--quiet",unit],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0
+
+
+def start(unit):
+    # Track before starting so a partly activated unit is still closed.
+    if unit not in STARTED:STARTED.append(unit)
+    cmd("systemctl","start",unit,timeout=240)
+    require(active(unit),"UNIT_INACTIVE_"+unit.upper().replace("-","_").replace(".","_"))
+
+
+def new(path,data,bits=0o600,uid=0,gid=0):
+    path=Path(path)
+    if isinstance(data,str):data=data.encode()
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,bits)
+    with os.fdopen(fd,"wb") as f:
+        os.fchown(f.fileno(),uid,gid);os.fchmod(f.fileno(),bits)
+        f.write(data);f.flush();os.fsync(f.fileno())
+
+
+def replace_owned(path,data):
+    if isinstance(data,str):data=data.encode()
+    fd,tmp=tempfile.mkstemp(dir=path.parent,prefix=".r81-")
+    try:
+        with os.fdopen(fd,"wb") as f:f.write(data);f.flush();os.fsync(f.fileno())
+        os.replace(tmp,path)
+    finally:Path(tmp).unlink(missing_ok=True)
+
+
+def mkdir(path,mode=0o700,uid=0,gid=0):
+    p=Path(path);p.mkdir(mode=mode);os.chown(p,uid,gid);p.chmod(mode)
+
+
+def private_settings(args):
+    if args.config_uri:
+        config=private.from_gcs(args.config_uri)
+        require(args.config_file is None,"CONFIG_MODE")
+    else:
+        require(args.config_file is not None,"PRIVATE_CONFIG_REQUIRED")
+        config=private.from_file(args.config_file)
+    return config
+
+
+def probe(config):
+    try:public=private.metadata("instance/network-interfaces/0/access-configs/0/external-ip",128).decode().strip()
+    except Exception:public=None
+    p=h.probe(observed_public=public)
+    require(p["endpoint_status"]=="PUBLIC_IP_MATCH","PUBLIC_IP_UNVERIFIED")
+    # No IPv6 listener is deployed: do not issue a certificate with a stray AAAA.
+    import socket
+    try:aaaa=socket.getaddrinfo(h.DOMAIN,None,socket.AF_INET6)
+    except socket.gaierror as e:
+        if e.errno not in (socket.EAI_NONAME,getattr(socket,"EAI_NODATA",socket.EAI_NONAME)):raise
+        aaaa=[]
+    require(not aaaa,"DOMAIN_AAAA_NOT_SUPPORTED")
+    p["collector_url"]=render.collector_url(config["collector_url"],p["public_ipv4"])
+    from urllib.parse import urlsplit
+    collector_ips={x[4][0] for x in socket.getaddrinfo(urlsplit(p["collector_url"]).hostname,443,socket.AF_INET,socket.SOCK_STREAM)}
+    require(bool(collector_ips) and p["public_ipv4"] not in collector_ips and p["local_ipv4"] not in collector_ips
+            and all(ipaddress.IPv4Address(x).is_global and not ipaddress.IPv4Address(x).is_multicast for x in collector_ips),"COLLECTOR_NOT_INDEPENDENT")
+    require(p.get("wan_gateway"),"DEFAULT_GATEWAY_REQUIRED")
+    return p
+
+
+def check_clean(p,manifest):
+    require(os.geteuid()==0,"ROOT_REQUIRED")
+    require(Path("/run/systemd/system").is_dir(),"SYSTEMD_REQUIRED")
+    roots={Path("/"+"/".join(x.split("/")[:2])) for x in manifest if x.startswith("opt/")}
+    roots.update({CONF,WEB,Path("/etc/genius-auto-vpn-r18"),Path("/etc/genius-l2tp-r70"),FORWARD,
+                  Path("/var/lib/genius-auto-vpn-r5-admin"),Path("/var/lib/genius-auto-vpn-r18"),
+                  Path("/var/lib/genius-auto-vpn-r41"),Path("/var/lib/genius-auto-vpn-r46"),
+                  Path("/var/lib/genius-auto-vpn-r55"),Path("/var/lib/genius-auto-vpn-r56"),
+                  STATE,Path("/var/lib/genius-r73-telemetry"),Path("/var/lib/genius-r79-sources"),
+                  Path("/var/lib/genius-r81-acme"),Path("/etc/letsencrypt/live")/h.DOMAIN})
+    roots.update(Path("/"+x) for x in manifest if x.startswith("etc/systemd/"))
+    require(not any(os.path.lexists(x) for x in roots),"EXISTING_INSTALLATION")
+    require(not any(active(x) for x in (*UNITS,"nginx.service","xl2tpd.service","ufw.service","firewalld.service")),"EXISTING_SERVICE")
+    interfaces=json.loads(cmd("ip","-j","link","show"))
+    require(not any(x["ifname"].startswith(("ppp","g-auto-","genius-")) for x in interfaces),"EXISTING_VPN_INTERFACE")
+    try:pwd.getpwnam(ACCOUNT)
+    except KeyError:pass
+    else:raise Review("EXISTING_SERVICE_ACCOUNT")
+    require(not Path("/usr/sbin/policy-rc.d").exists(),"EXISTING_PACKAGE_POLICY")
+    # Never take over a hosting firewall or existing application stack.
+    if shutil.which("nft"):
+        require(not json.loads(cmd("nft","-j","list","tables"))["nftables"][1:],"EXISTING_FIREWALL")
+    require(Path("/dev/ppp").exists() or Path("/lib/modules").exists(),"PPP_NOT_AVAILABLE")
+
+
+def apt():
+    policy=Path("/usr/sbin/policy-rc.d")
+    body=b"#!/bin/sh\nexit 101\n"
+    new(policy,body,0o755)
+    try:
+        env={**os.environ,"DEBIAN_FRONTEND":"noninteractive","NEEDRESTART_MODE":"l"}
+        cmd("apt-get","update",timeout=600,env=env)
+        cmd("apt-get","install","-y","--no-install-recommends",*PACKAGES,timeout=1200,env=env)
+    finally:
+        if policy.read_bytes()==body:policy.unlink()
+    require(not active("nginx.service") and not active("xl2tpd.service"),"PACKAGE_DEFAULT_SERVICE_ACTIVE")
+    cmd("systemctl","mask","nginx.service","xl2tpd.service")
+    say("R81_PACKAGES=PASS")
+
+
+def perimeter_text(wan):
+    # The fresh VM gate is deliberately restrictive on forwarding and leaves
+    # all unrelated input (including the administrator's SSH) untouched. Its
+    # public listener rules do not purport to override other base chains.
+    require(re.fullmatch(r"[A-Za-z0-9_.-]{1,15}",wan),"WAN")
+    return f"""table inet genius_r81_perimeter {{
+ chain input {{
+  type filter hook input priority filter + 10; policy accept;
+  iifname != "lo" tcp dport {{ 8728, 8729, 18645 }} drop
+  iifname "{wan}" tcp dport {{ 80, 443 }} accept
+  iifname "{wan}" udp dport {{ 1701, 51826 }} accept
+ }}
+ chain forward {{
+  type filter hook forward priority filter + 10; policy drop;
+  iifname "g-auto-v7" oifname "{wan}" meta nfproto ipv4 accept
+  iifname "{wan}" oifname "g-auto-v7" meta nfproto ipv4 accept
+  iifname "ppp*" oifname "{wan}" meta nfproto ipv4 accept
+  iifname "{wan}" oifname "ppp*" meta nfproto ipv4 accept
+ }}
+}}
+"""
+
+
+def install_perimeter(p):
+    new(CONF/"perimeter.nft",perimeter_text(p["wan"]))
+    unit="""[Unit]
+Description=GENIUS R81 standalone perimeter
+After=network-online.target nftables.service
+Wants=network-online.target
+Before=genius-auto-vpn-r8-v7.service genius-r70-l2tp.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/sbin/nft -c -f /etc/genius-r81/perimeter.nft
+ExecStart=/usr/sbin/nft -f /etc/genius-r81/perimeter.nft
+ExecStop=/usr/sbin/nft delete table inet genius_r81_perimeter
+[Install]
+WantedBy=multi-user.target
+"""
+    new("/etc/systemd/system/"+PERIMETER,unit,0o644)
+    for u in (WG,V6,HTTPS):
+        d=Path("/etc/systemd/system/"+u+".d")
+        if not d.exists():mkdir(d,0o755)
+        new(d/"81-perimeter.conf","[Unit]\nRequires="+PERIMETER+"\nAfter="+PERIMETER+"\n",0o644)
+
+
+def python_at(path,code,*args,data=None,service=False):
+    command=[sys.executable,"-B","-c",code,*map(str,args)]
+    if service:command=["runuser","-u",ACCOUNT,"--",*command]
+    return cmd(*command,data=data,cwd=path,timeout=30)
+
+
+def copy_runtime(stage):
+    # No replacement of an existing destination file.
+    private_dirs={"genius-auto-vpn-r8","genius-auto-vpn-r46","genius-l2tp-r70"}
+    for src in sorted((stage/"opt").iterdir()):
+        dest=Path("/opt")/src.name
+        mkdir(dest,0o700 if src.name in private_dirs else 0o755)
+        for f in sorted(src.iterdir()):
+            require(f.is_file() and not f.is_symlink(),"RUNTIME_SHAPE")
+            new(dest/f.name,f.read_bytes(),0o700 if f.name=="runtime.sh" else 0o644)
+    for src in sorted((stage/"etc/systemd/system").rglob("*")):
+        if src.is_file():
+            dest=Path("/etc/systemd/system")/src.relative_to(stage/"etc/systemd/system")
+            if not dest.parent.exists():mkdir(dest.parent,0o755)
+            new(dest,src.read_bytes(),0o644)
+
+
+def seed_state(owner,password):
+    cmd("useradd","--system","--user-group","--no-create-home","--shell","/usr/sbin/nologin",ACCOUNT)
+    u=pwd.getpwnam(ACCOUNT);uid,gid=u.pw_uid,u.pw_gid
+    for d in ("/var/lib/genius-auto-vpn-r5-admin","/var/lib/genius-auto-vpn-r18","/var/lib/genius-auto-vpn-r41"):
+        mkdir(d,0o700,uid,gid)
+    for d in ("/var/lib/genius-auto-vpn-r46","/var/lib/genius-auto-vpn-r55"):
+        mkdir(d)
+    for d in ("/var/lib/genius-auto-vpn-r56","/var/lib/genius-r73-telemetry","/var/lib/genius-r79-sources","/var/lib/genius-r79-sources/report"):
+        mkdir(d,0o750,0,gid)
+    mkdir("/var/lib/genius-r79-sources/config",0o700,uid,gid)
+    mkdir(WEB);mkdir("/etc/genius-auto-vpn-r18")
+    token=panel.new_proxy_token()
+    new(WEB/"proxy-token",token+"\n")
+    new("/etc/genius-auto-vpn-r18/monitor.key",secrets.token_bytes(32))
+    # Generate unique WireGuard private key on the new server, never publish.
+    key=cmd("wg","genkey").strip()
+    require(re.fullmatch(rb"[A-Za-z0-9+/]{43}=",key),"WG_KEY")
+    new("/opt/genius-auto-vpn-r8/server.key",key+b"\n")
+    python_at("/opt/genius-auto-vpn-r8","import os,enrollment;os.umask(0o077);enrollment.Registry('peers.sqlite3')")
+    python_at("/opt/genius-auto-vpn-r41","import os;from durable_stage import DurableStage;os.umask(0o077);s=DurableStage('/var/lib/genius-auto-vpn-r41');\nwith s.session() as db: assert db.execute('SELECT count(*) FROM tx').fetchone() == (0,)",service=True)
+    # Pass the password only on a private pipe, and let the original R80 store
+    # generate its PBKDF2 salt/hash. No plaintext password stored.
+    python_at("/opt/genius-auto-vpn-r5-admin","import os,sys;from admin_panel import Store,OWNER;os.umask(0o077);assert OWNER==sys.argv[1];s=Store('/var/lib/genius-auto-vpn-r5-admin/admin.sqlite3');s.init(sys.stdin.read())",owner,data=password.encode(),service=True)
+    # Registry initialization under the same service uid used by the backend.
+    python_at("/opt/genius-auto-vpn-r5-admin","import os;import source_config as c;os.umask(0o077);d=c.migrate({'schema':1,'revision':'0'*32,'rows':[]});\nwith c.locked(create=True): c.atomic(c.CONFIG,d)",service=True)
+    new(CONF/"fresh-lineage","R81_FRESH_EMPTY\n")
+    # Original R70 init creates its private fleet and vault plus empty guard.
+    cmd(sys.executable,"-B",PPP,"init")
+    say("R81_FRESH_STATE=PASS")
+    return token
+
+
+def initial_policy():
+    cmd("systemctl","start",FEED,timeout=300)
+    d=json.loads(REPORT.read_text())
+    require(len(d["rows"])==3 and all(x["status"]=="OK" for x in d["rows"]),"THREE_SOURCES_NOT_READY")
+    cmd(sys.executable,"-B","/opt/genius-auto-vpn-r55/policy_snapshot.py",str(POLICY))
+    say("R81_THREE_FEEDS=PASS")
+
+
+def configure_tls(token,p):
+    mkdir("/var/lib/genius-r81-acme",0o755)
+    new(WEB/"nginx.conf",panel.nginx_text())
+    start(HTTPS)
+    # Do not use fake email or silently accept a self-signed certificate.
+    cmd(*panel.certbot_args(staging=True),timeout=240)
+    cmd(*panel.certbot_args(),timeout=240)
+    cert=Path(panel.CERT)/"fullchain.pem"
+    cmd("openssl","x509","-in",str(cert),"-noout","-checkhost",h.DOMAIN)
+    cmd("openssl","x509","-in",str(cert),"-noout","-checkend","604800")
+    replace_owned(WEB/"nginx.conf",panel.nginx_text(token,True))
+    cmd("/usr/sbin/nginx","-e","stderr","-p",str(WEB)+"/","-t","-c",str(WEB/"nginx.conf"))
+    cmd("systemctl","reload",HTTPS)
+    hooks=Path("/etc/letsencrypt/renewal-hooks/deploy")
+    hooks.mkdir(mode=0o755,parents=True,exist_ok=True)
+    new(hooks/"genius-r81-nginx",panel.renewal_hook(),0o755)
+    cmd("systemctl","enable","--now","certbot.timer")
+    require(active("certbot.timer"),"CERTBOT_TIMER_INACTIVE")
+    say("R81_TRUSTED_TLS=PASS")
+
+
+def verify_empty(p):
+    for unit in (PERIMETER,WG,BROKER,GATE,FEED_TIMER,MONITOR,V6,V6_SOCKET,V6_REFRESH,V6_MONITOR,V6_ROUTE,V7_ROUTE,BACK,HTTPS,TELEMETRY):
+        require(active(unit),"UNIT_HEALTH_"+unit.upper().replace("-","_").replace(".","_"))
+    require(cmd("wg","show","g-auto-v7","peers").strip()==b"","FRESH_PEERS_PRESENT")
+    require(json.loads((STATE/"fleet.json").read_text())=={"schema":1,"rows":[]},"FRESH_V6_PRESENT")
+    deadline=time.monotonic()+120
+    while time.monotonic()<deadline:
+        try:
+            a=json.loads(Path("/var/lib/genius-auto-vpn-r55/status.json").read_text())
+            b=json.loads((STATE/"routing71.json").read_text())
+            l=json.loads(Path("/var/lib/genius-r73-telemetry/live.json").read_text())
+            if a.get("status")=="WAITING" and a.get("enrolled_managed")==0 and b.get("status")=="WAITING" and b.get("enrolled")==0 and isinstance(l,dict):break
+        except (OSError,ValueError):pass
+        time.sleep(2)
+    else:raise Review("EMPTY_FLEET_HEALTH")
+    out=cmd("curl","--noproxy","*","--fail","--silent","--show-error","--max-time","10","--resolve",f"{h.DOMAIN}:443:{p['local_ipv4']}","https://"+h.DOMAIN+"/login")
+    require(b"password" in out.lower(),"PANEL_LOGIN_PAGE")
+    say("R81_EMPTY_FLEET_AND_PANEL=PASS")
+
+
+def rollback(previous):
+    # Fresh host only. Disable traffic first; never delete unknown live tables,
+    # touch foreign services, or undo unrelated package changes.
+    try:cmd("sysctl","-w","net.ipv4.ip_forward=0")
+    except Exception:pass
+    for u in reversed(STARTED):
+        try:cmd("systemctl","disable","--now",u,timeout=100)
+        except Exception:pass
+    try:
+        if FORWARD.exists() and FORWARD.read_text()=="net.ipv4.ip_forward=1\n":FORWARD.unlink()
+        cmd("sysctl","-w","net.ipv4.ip_forward="+previous)
+    except Exception:pass
+    if MARK.exists():replace_owned(MARK,"REVIEW_DO_NOT_RERUN\n")
+
+
+def apply(p,stage,owner,password):
+    previous=Path("/proc/sys/net/ipv4/ip_forward").read_text().strip()
+    require(previous=="0","FORWARDING_ALREADY_ENABLED")
+    old_umask=os.umask(0o077)
+    mkdir(CONF);new(MARK,"INSTALLING_TEST\n")
+    try:
+        apt()
+        require(not json.loads(cmd("nft","-j","list","tables"))["nftables"][1:],"EXISTING_FIREWALL_AFTER_APT")
+        copy_runtime(stage);install_perimeter(p)
+        cmd("systemctl","daemon-reload")
+        start(PERIMETER)
+        cmd("sysctl","-w","net.ipv4.ip_forward=1")
+        token=seed_state(owner,password)
+        del password
+        initial_policy()
+        start(WG);start(BROKER);start(GATE);start(RECOVERY)
+        start(V6);start(V6_SOCKET);start(V6_REFRESH);start(V6_MONITOR)
+        start(FEED_TIMER);start(MONITOR)
+        cmd("systemctl","start","genius-auto-vpn-r18-monitor.service")
+        cmd("systemctl","start","genius-r71-route.service",timeout=240)
+        start(V6_ROUTE);start(V7_ROUTE);start(TELEMETRY);start(BACK)
+        configure_tls(token,p)
+        verify_empty(p)
+        new(FORWARD,"net.ipv4.ip_forward=1\n",0o644)
+        cmd("systemctl","enable",*UNITS,timeout=120)
+        replace_owned(MARK,"CANDIDATE_EMPTY_FLEET_TEST_PASS\n")
+        say("RESULT=R81_FRESH_CANDIDATE_EMPTY_FLEET_PASS")
+        say("FASTTRACK=NORMAL_MODE_UNTIL_KERNEL_QUALIFIED")
+        say("OLD_REGISTRATIONS=NOT_RESTORED")
+    except BaseException:
+        rollback(previous)
+        raise
+    finally:os.umask(old_umask)
+
+
+def main():
+    a=argparse.ArgumentParser(description=__doc__)
+    mode=a.add_mutually_exclusive_group(required=True);mode.add_argument("--plan",action="store_true");mode.add_argument("--apply-test",action="store_true")
+    cfg=a.add_mutually_exclusive_group(required=True);cfg.add_argument("--config-uri");cfg.add_argument("--config-file")
+    args=a.parse_args()
+    try:
+        config=private_settings(args);p=probe(config)
+        manifest=render.check_payload(HERE/"payload")
+        if args.apply_test:check_clean(p,manifest)
+        if args.plan:
+            # No actual secrets, source URLs, phone, or passwords in public status.
+            print(json.dumps({k:v for k,v in p.items() if k!="collector_url"},indent=2))
+            say("RESULT=R81_PLAN_ONLY")
+            return
+        gate.confirm_number(config["owner_phone"])
+        owner,password=panel.credentials()
+        p["owner"]=owner
+        with tempfile.TemporaryDirectory(prefix="genius-r81-stage-") as tmp:
+            stage=Path(tmp)/"root"
+            info=render.render(HERE/"payload",stage,p)
+            say("R81_RENDER_FILES="+str(info["files"]))
+            apply(p,stage,owner,password)
+    except (Exception,KeyboardInterrupt) as e:
+        # No raw child exceptions or arbitrary configuration values.
+        say("RESULT=R81_REVIEW_"+(str(e) if isinstance(e,Review) else type(e).__name__))
+        raise SystemExit(1) from None
+
+
+if __name__=="__main__":main()

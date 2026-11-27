@@ -1,0 +1,65 @@
+"""Authenticated dashboard, backed by sanitized local telemetry."""
+import html,json,os,stat,time
+from pathlib import Path
+REPORT=Path('/var/lib/genius-r73-telemetry/live.json')
+ASSET=Path(__file__).with_name('r73.js')
+def e(s):return html.escape(str(s),quote=True)
+def load():
+    try:
+        with os.fdopen(os.open(REPORT,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW),'r') as f:
+            s=os.fstat(f.fileno())
+            if not stat.S_ISREG(s.st_mode) or s.st_uid!=0 or s.st_mode&0o027 or s.st_size>2*1024*1024:raise ValueError('report')
+            d=json.load(f)
+        if d['schema']!=1 or not 0<=time.time()-d['updated']<=7 or not isinstance(d['rows'],list) or len(d['rows'])>300:raise ValueError('stale')
+        return d
+    except (OSError,ValueError,TypeError,KeyError):return {'schema':1,'updated':None,'rows':[],'network':{},'health':{},'services':{},'routing':{},'feed':{},'errors':['Live telemetry unavailable or stale']}
+def fps(v):
+    if v is None:return '—'
+    for scale,u in [(1e9,'Gbps'),(1e6,'Mbps'),(1e3,'Kbps'),(1,'bps')]:
+        if v>=scale or scale==1:return f'{v/scale:,.2f} {u}'
+def volume(v,precision=2):
+    if v is None:return '—'
+    return f'{v/1e12:,.{precision}f} TB' if v>=1e12 else f'{v/1e9:,.{precision}f} GB'
+def badge(v):
+    color='good' if v in ('Connected','Verified','Synced','Verified at sync','Open','active','SYNCED') else 'bad' if v in ('Review','Unavailable','REVIEW','failed') else 'neutral'
+    return f'<span class="badge {color}">{e(v)}</span>'
+def metric(label,id,value,sub='',kind=''):
+    return '<article class="metric '+kind+'"><span class="metric-label">'+e(label)+'</span><strong class="metric-value" id="'+id+'">'+e(value)+'</strong><small>'+e(sub)+'</small></article>'
+def live_note():
+    return '<div class="livebar compact-live"><span><i class="pulse offline"></i> <b id="live-state">Connecting live data</b></span><small id="sample-time">Waiting for current sample</small></div>'
+def network_table(d):
+    b='<section><div class="section-head"><div><h3>Router traffic &amp; status</h3><p>Live VPN traffic · router perspective · speed / observed total</p></div><input class="search" data-filter="router-live" placeholder="Search routers…" aria-label="Search routers"></div><div class="tablewrap"><table><thead><tr><th>Router / VPN IP</th><th>VPN</th><th>API</th><th>Routing</th><th>Firewall</th><th>Host gate</th><th>↓ Download</th><th>↑ Upload</th></tr></thead><tbody id="router-live">'
+    for x in d['rows']:
+        tr=x.get('traffic',{})
+        b+='<tr data-router-ip="'+e(x['ip'])+'" data-router-name="'+e(x['name'])+'" data-router-version="'+e(x['version'])+'"><td><b>'+e(x['name'])+'</b><small class="row-sub">v'+e(x['version'])+' · '+e(x['ip'])+'</small></td>'+''.join('<td>'+badge(x[k])+'</td>' for k in ('vpn','api','routing','firewall','gate'))+'<td class="num">'+e(fps(tr.get('tx_bps')))+'<small class="row-sub">'+e(volume(tr.get('tx_bytes'),3))+'</small></td><td class="num">'+e(fps(tr.get('rx_bps')))+'<small class="row-sub">'+e(volume(tr.get('rx_bytes'),3))+'</small></td></tr>'
+    if not d['rows']:b+='<tr><td colspan="8" class="empty">No current router telemetry.</td></tr>'
+    return b+'</tbody></table></div><p class="footnote">Firewall = last successful owned routing/NAT/mangle readback; host gate = live admission set. Not an audit of unrelated firewall rules.</p></section>'
+def dashboard(d,monitor=False):
+    n=d.get('network',{});rs=d['rows']
+    b='<div class="livebar"><span><i class="pulse offline"></i> <b id="live-state">'+('Live telemetry' if d['updated'] else 'Telemetry unavailable')+'</b></span><small id="sample-time">Waiting for current sample</small><span class="spacer"></span><a class="button secondary" href="/router-list">Manage routers</a><a class="button" href="/vpn">+ New VPN</a></div>'
+    b+='<div class="tiles metrics">'+metric('VPS DOWNLOAD','wan-rx',fps(n.get('rx_bps')),'__R81_WAN__ · incoming','download')+metric('VPS UPLOAD','wan-tx',fps(n.get('tx_bps')),'__R81_WAN__ · outgoing','upload')+metric('TOTAL DOWNLOAD','total-rx',volume(n.get('rx_bytes'),3),'Observed bytes · persistent')+metric('TOTAL UPLOAD','total-tx',volume(n.get('tx_bytes'),3),'Observed bytes · persistent')+'</div>'
+    b+='<div class="overview-grid"><section class="graph"><div class="section-head"><div><h3>VPS bandwidth</h3><p>Last 60 seconds · Mbps</p></div><span class="legend"><i></i> Download <i></i> Upload</span></div><canvas id="traffic-chart" width="900" height="220" aria-label="Recent download and upload speed"></canvas><small>Chart begins with observed samples; missing samples are gaps.</small></section><section><h3>Server resources</h3><p>Singapore VPS · __R81_WAN__</p>'
+    for label,id in [('CPU utilization','cpu'),('Memory usage','memory'),('Disk usage','disk')]:
+        b+=f'<div class="resource"><div><span>{label}</span><b id="{id}-text">—</b></div><progress id="{id}-bar" max="100" value="0"></progress></div>'
+    b+='<small id="server-detail">—</small></section></div>'
+    b+='<div class="tiles summary">'+metric('ROUTERS','routers-count',len(rs) if d['updated'] else '—','L2TP + WireGuard')+metric('VPN CONNECTED','connected-count',sum(x['vpn']=='Connected' for x in rs) if d['updated'] else '—','Authenticated connectivity')+metric('ROUTING SYNCED','synced-count',sum(x['routing']=='Synced' for x in rs) if d['updated'] else '—','Verified admission')+metric('API PREFIXES','prefix-count',(d.get('feed',{}).get('prefixes') or '—') if d['updated'] else '—','Combined API union')+'</div>'
+    b+='<p id="live-errors" class="warn">'+e(' · '.join(d.get('errors',[])))+'</p>'+network_table(d)
+    if monitor:b+='<p class="footnote">VPN transfer includes management and customer traffic. For credentials and lifecycle actions use Router List.</p>'
+    return b
+def health(d):
+    h=d.get('health',{});b=live_note()+'<div class="tiles">'+metric('CPU CORES','health-cpu',h.get('cpus','—'))+metric('RAM','health-memory',volume((h.get('memory') or {}).get('total')))+metric('DISK','health-disk',volume((h.get('disk') or {}).get('total')))+metric('IP FORWARDING','health-forward','Enabled' if h.get('forwarding') is True else 'Disabled' if h.get('forwarding') is False else 'Unknown')+'</div><div class="tiles summary">'+metric('CPU UTILIZATION','health-cpu-percent','—')+metric('RAM USED','health-memory-used','—')+metric('DISK USED','health-disk-used','—')+metric('UPTIME','health-uptime','—')+'</div><section><div class="section-head"><h3>Service health</h3><small id="services-time">Waiting for service check</small></div><div class="tablewrap"><table><thead><tr><th>Service</th><th>Status</th></tr></thead><tbody id="services-live">'
+    for k,v in d.get('services',{}).items():b+='<tr><td>'+e(k)+'</td><td>'+badge(v)+'</td></tr>'
+    return b+'</tbody></table></div><p id="live-errors" class="warn">'+e(' · '.join(d.get('errors',[])))+'</p></section>'
+def settings():
+    return '<section><h3>Connection settings</h3><dl class="kv"><dt>RouterOS v7</dt><dd>WireGuard · UDP 51826 · 10.253.246.0/24</dd><dt>RouterOS v6</dt><dd>Plain L2TP · UDP 1701 · 10.253.247.0/24</dd><dt>Router API</dt><dd>TCP 8728 default · Custom port supported</dd><dt>Capacity</dt><dd>150 total reservations (software limit)</dd><dt>Routing</dt><dd>Automatic IPv4 TCP/UDP · Three API union</dd><dt>Telemetry</dt><dd>1-second sampling · persistent observed byte totals</dd><dt>Access</dt><dd>HTTPS login · authenticated administrators · CSRF protection</dd></dl><p class="warn">Plain L2TP does not encrypt traffic. Limit router API access to its VPN gateway. VPN counters include traffic overhead/management; VPS totals are not cloud billing records.</p></section>'
+CSS='''
+:root{--ink:#182843;--muted:#65758c;--primary:#2563eb;--border:#dfe6f0;--base:#f3f6fb;--nav:#101d34}
+body{background:var(--base);color:var(--ink);font:14px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.sidebar{background:var(--nav);border:0;width:238px;padding:26px 14px 18px;color:#fff}.sidebar .brand{padding:0 8px 30px}.sidebar .brand small{color:#99adc8}.sidebar .nav-label{color:#8399b7;letter-spacing:1.4px;padding-top:18px}.sidebar .menu a{color:#bccbe0;border-radius:9px;min-height:43px}.sidebar .menu a:hover{color:#fff;background:#243752}.sidebar .menu a[aria-current=page]{color:white;background:#2563eb;box-shadow:0 5px 14px #0003}.sidebar-bottom button{background:#243752;color:white}.workspace{margin-left:238px}.topbar{height:66px}.content{padding:26px 30px;max-width:1700px}.page-head h2{font-size:29px;color:#16243a}.mode{color:#63758d}.page-head{margin-bottom:18px}.tiles.metrics{grid-template-columns:repeat(4,minmax(0,1fr))}.metric{min-width:0;padding:20px;position:relative}.metric-label{display:block;font-size:11px;letter-spacing:1px;font-weight:700;color:#6b7c94}.metric-value{font:700 clamp(20px,2.15vw,34px)/1.25 system-ui;letter-spacing:-1px;margin:10px 0 4px;font-variant-numeric:tabular-nums}.metric.download{border-top:3px solid #2563eb}.metric.upload{border-top:3px solid #0d9488}.metric.download .metric-value{color:#2563eb}.metric.upload .metric-value{color:#0d9488}.metric small{font-size:12px}.livebar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px}.pulse{display:inline-block;width:8px;height:8px;background:#16a34a;border-radius:50%;box-shadow:0 0 0 4px #16a34a22;margin-right:5px}.pulse.offline{background:#94a3b8;box-shadow:none}.pulse.partial{background:#d97706;box-shadow:0 0 0 4px #d9770622}.spacer{flex:1}.button{background:#2563eb;color:white;text-decoration:none;display:inline-flex;padding:10px 15px;border-radius:8px;font-weight:600}.button.secondary{background:white;color:#334155;border:1px solid #dbe3ef}button.secondary{background:#e8eff9;color:#1d4ed8}.overview-grid{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(250px,1fr);gap:14px;margin:14px 0}.overview-grid section{margin:0;min-width:0}.section-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}.section-head h3{margin-bottom:3px}.section-head p{margin:0}.graph canvas{width:100%;height:215px;display:block}.legend{font-size:12px;color:#64748b}.legend i{display:inline-block;width:9px;height:9px;border-radius:3px;background:#2563eb;margin:0 4px 0 8px}.legend i:last-child{background:#0d9488}.resource{margin:17px 0}.resource>div{display:flex;justify-content:space-between;gap:8px}progress{width:100%;height:8px;accent-color:#2563eb}.summary .metric{padding:16px 19px}.summary .metric-value{font-size:28px}.badge{display:inline-block;font-size:11px;font-weight:650;padding:4px 8px;line-height:1.3;border-radius:20px;white-space:nowrap}.badge.good{background:#e4f5eb;color:#137943}.badge.bad{background:#fee8e7;color:#ba3128}.badge.neutral{background:#edf1f6;color:#576b85}td{vertical-align:middle;font-size:13px;padding:13px 10px}th{white-space:nowrap;color:#61728c;padding:11px 10px}.row-sub{display:block;font-size:11px;color:#718198;white-space:nowrap}.num{font-variant-numeric:tabular-nums;white-space:nowrap;font-weight:650}.search{max-width:250px}.footnote{font-size:12px;margin:13px 0 0}.empty{text-align:center;padding:25px;color:var(--muted)}.warn:empty{display:none}details{padding:14px 0;border-bottom:1px solid #e4eaf2}summary{font-weight:650;cursor:pointer}details form{padding:10px 0}details:last-child{border:0}.actions-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}.actions-grid>div{border:1px solid #e5eaf1;border-radius:8px;padding:14px}form button+button{margin-left:8px}.danger{background:#b91c1c}.kv{display:grid;grid-template-columns:180px 1fr;gap:12px}.kv dt{color:var(--muted)}.kv dd{margin:0;font-weight:600}.login-card .brand{color:#172033}.login-card .brand small{color:#64748b}.login-shell{background:radial-gradient(ellipse at top,#dceafe,#f3f6fb 60%)}.login-card section{box-shadow:0 15px 40px #1d4ed81a}
+textarea{font:13px/1.5 monospace;border:1px solid #cbd5e1;border-radius:8px;padding:12px;background:#f8fafc;max-width:100%}
+@media(max-width:1100px){.tiles.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.overview-grid{grid-template-columns:1fr}.graph canvas{height:180px}}@media(max-width:760px){.sidebar{width:100%;position:static;padding:12px}.sidebar .brand{padding:0 4px 8px}.sidebar .menu{display:grid;grid-template-columns:repeat(2,1fr)}.sidebar .nav-label{display:none}.sidebar .menu a{min-height:34px;padding:7px 9px;font-size:12px}.sidebar-bottom{padding-top:8px}.workspace{margin-left:0}.content{padding:18px 12px}.topbar{height:54px;padding:0 15px}.metric{padding:13px}.metric-value{font-size:24px}.summary .metric-value{font-size:24px}.kv{grid-template-columns:1fr;gap:4px}.kv dd{margin-bottom:10px}.page-head h2{font-size:25px}}
+'''
+
+CSS += '''
+.compact-live{margin:0 0 12px}.metric-value,.num,.resource b{font-variant-numeric:tabular-nums}.pulse:not(.offline):not(.partial){animation:livepulse 1.8s ease-in-out infinite}@keyframes livepulse{50%{box-shadow:0 0 0 6px #16a34a0a}}@media(prefers-reduced-motion:reduce){.pulse{animation:none}}
+'''

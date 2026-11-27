@@ -1,0 +1,12 @@
+[Unit]
+Description=GENIUS R41 local read-only closed gate attestation
+[Socket]
+ListenStream=/run/genius-r41-gate.sock
+SocketUser=geniusautovpn5
+SocketGroup=geniusautovpn5
+SocketMode=0600
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target

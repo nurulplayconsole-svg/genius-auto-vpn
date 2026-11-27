@@ -1,0 +1,20 @@
+[Unit]
+Description=GENIUS R70 plain L2TP server (management only)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+RuntimeDirectory=genius-r70-l2tp genius-r70-links
+RuntimeDirectoryMode=0700
+BindReadOnlyPaths=/etc/genius-l2tp-r70/ppp:/etc/ppp
+ProtectHome=yes
+ExecStartPre=/usr/bin/python3 -B /opt/genius-l2tp-r70/cli.py guard
+ExecStart=/usr/sbin/xl2tpd -D -c /etc/genius-l2tp-r70/xl2tpd.conf -p /run/genius-r70-l2tp/xl2tpd.pid -C /run/genius-r70-l2tp/control
+KillMode=control-group
+Restart=on-failure
+RestartSec=4
+[Install]
+WantedBy=multi-user.target

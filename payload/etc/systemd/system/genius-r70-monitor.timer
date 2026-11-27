@@ -1,0 +1,7 @@
+[Unit]
+Description=GENIUS R70 API monitoring timer
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=60s
+[Install]
+WantedBy=timers.target

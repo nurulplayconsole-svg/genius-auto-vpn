@@ -1,0 +1,9 @@
+[Unit]
+Description=GENIUS AUTO VPN periodic read-only API status
+[Timer]
+OnCalendar=*-*-* *:*:00
+Persistent=true
+AccuracySec=5s
+Unit=genius-auto-vpn-r18-monitor.service
+[Install]
+WantedBy=timers.target

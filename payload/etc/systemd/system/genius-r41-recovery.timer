@@ -1,0 +1,8 @@
+[Unit]
+Description=GENIUS R41 recovery periodic check
+[Timer]
+OnBootSec=60s
+OnUnitInactiveSec=60s
+Unit=genius-r41-recovery.service
+[Install]
+WantedBy=timers.target
