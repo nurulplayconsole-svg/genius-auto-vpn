@@ -144,7 +144,7 @@ def main():
             q=Path('/etc/genius-r81/fresh-lineage')
             s=q.lstat()
             need(stat.S_ISREG(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022
-                 and q.read_text()=='R81_FRESH_EMPTY\n','FRESH_LINEAGE_REQUIRED')
+                 and q.read_text() in ('R81_FRESH_EMPTY\n','R81_RESTORED_VERIFIED\n'),'FRESH_LINEAGE_REQUIRED')
         pause()
         try:
             while not STOP:

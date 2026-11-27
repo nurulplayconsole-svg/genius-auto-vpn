@@ -155,7 +155,10 @@ def check_clean(p,manifest):
                   Path("/var/lib/genius-auto-vpn-r41"),Path("/var/lib/genius-auto-vpn-r46"),
                   Path("/var/lib/genius-auto-vpn-r55"),Path("/var/lib/genius-auto-vpn-r56"),
                   STATE,Path("/var/lib/genius-r73-telemetry"),Path("/var/lib/genius-r79-sources"),
-                  Path("/var/lib/genius-r81-acme"),Path("/etc/letsencrypt/live")/h.DOMAIN})
+                  Path("/var/lib/genius-r81-acme"),Path("/etc/letsencrypt/live")/h.DOMAIN,
+                  Path("/opt/genius-r81-recovery"),Path("/opt/genius-r81-github-backup"),
+                  Path("/root/genius-auto-vpn-dr-ssh"),
+                  *(Path("/etc/systemd/system")/u for u in ("genius-r81-activate.timer","genius-r81-activate.service","genius-r81-fastpath.service","genius-r81-github-backup.timer","genius-r81-github-backup.service"))})
     roots.update(Path("/"+x) for x in manifest if x.startswith("etc/systemd/"))
     require(not any(os.path.lexists(x) for x in roots),"EXISTING_INSTALLATION")
     require(not any(active(x) for x in (*UNITS,"nginx.service","xl2tpd.service","ufw.service","firewalld.service")),"EXISTING_SERVICE")

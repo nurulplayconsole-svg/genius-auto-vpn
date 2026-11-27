@@ -80,7 +80,7 @@ def oid(raw):
     need(re.fullmatch(r'[a-f0-9]{40}',val) is not None, 'GIT_OBJECT_ID')
     return val
 
-def send(raw, public, work, env, remote=REMOTE, now=None):
+def send(raw, public, work, env, remote=REMOTE, now=None, expected_parent=None):
     """Never checkout the remote tree or force a branch update."""
     fp=envelope_check(raw, public)
     now=now or datetime.datetime.now(datetime.timezone.utc)
@@ -92,6 +92,7 @@ def send(raw, public, work, env, remote=REMOTE, now=None):
     repo=work/'writer.git'
     git(['clone','--bare','--depth','1','--single-branch','--branch',BRANCH,remote,str(repo)],env)
     parent=oid(git(['rev-parse','HEAD'],env,repo))
+    need(expected_parent is None or parent==expected_parent,'RECOVERY_PARENT_ADVANCED')
     git(['read-tree',parent],env,repo)
     for name,data in ((SNAPSHOT,raw),(MANIFEST,metadata)):
         blob=oid(git(['hash-object','-w','--stdin'],env,repo,data))

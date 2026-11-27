@@ -70,3 +70,8 @@ class Backup(unittest.TestCase):
         self.assertIn('StrictHostKeyChecking=yes',env['GIT_SSH_COMMAND'])
         self.assertIn('IdentityAgent=none',env['GIT_SSH_COMMAND'])
         self.assertEqual(env['GIT_ALLOW_PROTOCOL'],'ssh')
+
+    def test_expected_parent_prevents_stale_restore_overwrite(self):
+        with self.assertRaisesRegex(g.Review,'RECOVERY_PARENT_ADVANCED'):
+            g.send(self.raw,self.key.public_key(),self.work('w'),self.env,self.remote.as_uri(),expected_parent='1'*40)
+        self.assertEqual(g.git(['rev-list','--count','main'],self.env,self.remote).strip(),b'1')

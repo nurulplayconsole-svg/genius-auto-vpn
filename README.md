@@ -130,3 +130,64 @@ The owner confirmed the live R81.8 plan: four v7 registrations/vaults, two v6 re
 The restore candidate uses the normal fresh-host package, systemd, TLS and state initialization path. It rebuilds the firewall for the new host and materializes the verified data. First feed fetch checks each enabled/disabled registry row and binds the fresh policy digest to the report. It verifies WireGuard key and exact allowed peer mappings and L2TP CHAP/guard. It deliberately leaves IPv4 forwarding off, a persistent default-drop forwarding perimeter with no exceptions, no routing workers, no recovery timer/gate socket, and no FastTrack. Only management services start; router-changing UI operations are not qualified. Live customer traffic activation, reboot and failover checks, endpoint conversion, independent target GitHub delivery, renewed backup publisher enrollment and real TLS/collector checks are outstanding. Do not use this candidate as a production cutover command.
 
 160 local tests passed (including materialization, refusal and closed-forwarding checks). No source-host or router changes were performed in this checkpoint. Do not delete the old cloud account merely on the basis of this code or the previous data-only recovery checks.
+
+## R81.10 owner-authorized one-command recovery candidate
+
+The new target CLI uses a temporary root-only GitHub CLI device authorization
+session. Authenticate as the owner (browser approval; no remembered PAT or
+local backup file is requested). The independent private escrow workflow
+accepts only the new installation-specific request type, checks the owner
+and exact pinned workflow revision, and seals the recovery bundle to a
+one-time target key. The three exact hidden identity values are a local
+confirmation only. They never replace independent owner authentication.
+The new target fetches both ciphertext and its manifest at one immutable
+private data repository commit, validates/decrypts in memory, and rejects
+unverified or changed recovery state. No old deploy private key is copied.
+
+`target_install.py --plan` is the independent target plan; `--apply` is a
+**clean-target candidate**, not a qualified production failover command.
+It requires Ubuntu 24.04, a supported stable default route and a correctly
+assigned public domain, independent Collector reachability, provider ingress,
+source host confirmed fenced/offline, and a new panel administrator.
+A stale backup needs explicit acceptance. All host packages, owned systemd
+services, local firewall and ACME TLS setup are automated on the supported
+clean host. It first restores management with customer forwarding closed.
+After verified target credentials, it provisions a new repo-scoped write
+deploy key through the authenticated GitHub owner session and reestablishes
+30-minute encrypted backup. The first push refuses a moved backup commit.
+The old data and key remain in separate private GitHub repositories.
+
+A root-only activation timer starts normal routing workers with the closed
+outer perimeter and waits for both fleets to complete the same current
+feed revision with exact expected counts and zero review/unknown drain.
+Only then is the dedicated outer forwarding perimeter opened atomically.
+The R77 directional fastpath candidate re-runs isolated WireGuard/L2TP
+TCP/UDP, revocation and target-withdrawal checks against the standalone
+firewall on the new kernel; it derives its expected full forwarding
+shape in a separate namespace, not from arbitrary live rules. It attaches
+only after exact topology and rule checks. Known unsupported topologies
+(including public addresses directly assigned on WAN in this R77 variant),
+unexpected firewall changes or failed qualification remain on normal
+routing. The monitor is an asynchronous fallback, not an atomic root
+network-change interlock. Do not modify external firewall/routing rules
+while accelerated.
+
+The fresh v7 command targets the stable domain. The new v6 command candidate
+resolves it to an IPv4 address and creates a per-slot scheduler restricted
+to its named, commented, matching-user L2TP client. The scheduler's RouterOS
+syntax and failover/re-enrollment behavior still require live device testing.
+Existing v6 and v7 registrations are preserved but **their actual existing
+router endpoint configurations have not been migrated**. Existing v7
+ownership journals may also require exact endpoint reconciliation; never
+clear journals or blindly overwrite live routers to make this pass.
+
+Do not delete the source cloud account yet. New target boot, actual GitHub
+CLI workflow/credential permissions, TLS, target router reconnection, routing,
+FastTrack throughput and backup publication have not been proven on a real
+new VPS. The Collector DNS name alone does not establish that its producer
+will survive deletion of the old Google project; check the independent
+producer. Provider-level security groups/firewalls are outside the host:
+open the documented TCP 80/443 and UDP 1701/51826 ingress on the target
+provider before use if required. The installer does not possess arbitrary
+cloud account credentials. Retain the previous verified backup and
+source until end-to-end migration is qualified.

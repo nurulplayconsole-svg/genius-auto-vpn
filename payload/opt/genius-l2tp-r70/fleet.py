@@ -10,6 +10,7 @@ BASE=Path('/etc/genius-l2tp-r70'); STATE=Path('/var/lib/genius-l2tp-r70')
 RUN=Path('/run/genius-r70-links')
 POOL=ip.IPv4Network('10.253.247.0/24'); LOCAL='10.253.247.1'
 PUBLIC='__R81_PUBLIC_IPV4__'; BIND='__R81_LOCAL_IPV4__'; TABLE='genius_l2tp_r70'
+DOMAIN='bgp.geniusapps.store'; DNS_SCHED='genius-r81-l2tp-dns'
 UNIT='genius-r70-l2tp.service'
 V7=Path('/opt/genius-auto-vpn-r8/peers.sqlite3')
 SLOTS=range(2,152); LIMIT=150
@@ -74,15 +75,23 @@ def v7_names():
 def find(d,n):return next((r for r in d['rows'] if r['name'].casefold()==label(n).casefold()),None)
 def commands(n,pw):
     need(re.fullmatch('[a-f0-9]{64}',pw) is not None,'SECRET_FORMAT')
-    addr=peer(n);name=iface(n)
+    addr=peer(n);name=iface(n);scheduler=DNS_SCHED+'-'+str(n)
     a='''{
+:if ([:len [/system scheduler find where name="'''+scheduler+'''"]] != 0) do={:error "R81_DNS_SCHED_EXISTS"};
 :if ([:len [/interface find where name="''' + name + '''"]] != 0) do={:error "R70_INTERFACE_EXISTS"};
 :if ([:len [/ip address find where address="''' + addr + '''/32"]] != 0) do={:error "R70_ADDRESS_EXISTS"};
 :foreach r in=[/ip route find] do={:local d [/ip route get $r dst-address]; :if (([:tostr $d] != "0.0.0.0/0") && (([:toip "''' + LOCAL + '''"] in $d) || ([:toip "''' + addr + '''"] in $d))) do={:error "R70_ROUTE_OVERLAP"}; };
 :put "R70_PRECHECK_OK";
 }'''
+    # RouterOS v6 connect-to is numeric. Resolve once, then a narrowly
+    # scoped periodic scheduler updates only this exact owned L2TP client.
+    script=':do { :local p [:resolve "'+DOMAIN+'"]; :local x [/interface l2tp-client find where name="'+name+'" and comment="GENIUS-R70-L2TP" and user="'+login(n)+'"]; :if ([:len $x] = 1) do={ :if ([/interface l2tp-client get $x connect-to] != $p) do={ /interface l2tp-client set $x connect-to=$p; }; }; } on-error={ :log warning "GENIUS-R81-DNS-RETRY"; }'
+    quoted='"'+script.replace('\\','\\\\').replace('"','\\"').replace('$','\\$')+'"'
     b='''{
-/interface l2tp-client add name='''+name+''' connect-to='''+PUBLIC+''' user='''+login(n)+''' password="'''+pw+'''" use-ipsec=no allow=chap profile=default add-default-route=no use-peer-dns=no max-mtu=1400 max-mru=1400 disabled=no comment="GENIUS-R70-L2TP";
+:local remote [:resolve "'''+DOMAIN+'''"];
+:if ($remote != [:toip "'''+PUBLIC+'''"]) do={:error "R81_DNS_REVIEW"};
+/interface l2tp-client add name='''+name+''' connect-to=$remote'''+''' user='''+login(n)+''' password="'''+pw+'''" use-ipsec=no allow=chap profile=default add-default-route=no use-peer-dns=no max-mtu=1400 max-mru=1400 disabled=no comment="GENIUS-R70-L2TP";
+/system scheduler add name="'''+scheduler+'''" interval=1m start-time=startup policy=read,write,test on-event='''+quoted+''' comment="GENIUS-R81-L2TP-DNS";
 :put "R70_L2TP_CLIENT_CREATED";
 }'''
     # User asked three blocks historically; third is read-only status, no API or routing edits.

@@ -18,7 +18,7 @@ NAME='genius-r81-github-backup'
 HASHES={
     'recovery_snapshot.py':'bacbd98bc41a9f2785bf8bc7e69aca908f29e7063920a9477d2451f2bc98932c',
     'portable_recovery.py':'8363693c0184b002012fbed0d6b2c67d8a9aca40985c441a03c9969c93ed9f43',
-    'github_backup.py':'a8af91218ef59ae09cd9a93a8a6c92fca68e55157af05aa33204ccdeea4297eb',
+    'github_backup.py':'91094787dc99e40d94c4f51dcbe6fc773a4eb298d7b79274b898cc9b788d2175',
 }
 
 SERVICE='''[Unit]
@@ -92,6 +92,13 @@ def install(directory):
     print('R81_INITIAL_EXISTING_SNAPSHOT_UPLOAD_BEGIN',flush=True)
     g.publish(public,archive,private)
     src[p.PUBLIC]=p.public_pem(p.load_public(public))
+    enable_publisher(src)
+
+def enable_publisher(src):
+    service=UNITS/(NAME+'.service')
+    timer=UNITS/(NAME+'.timer')
+    for path in (DEST,service,timer):
+        need(not os.path.lexists(path),'EXISTING_INSTALLATION')
     created=[]; made_dir=False; enabled=False
     try:
         DEST.mkdir(mode=0o700); made_dir=True
