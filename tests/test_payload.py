@@ -68,6 +68,16 @@ class PrivateConfig(unittest.TestCase):
         self.assertEqual(p.validate(d),d)
         for change in [{'owner_phone':'1234'},{'owner_phone':12345678},{'schema':2},{'extra':'x'}]:
             with self.subTest(change=change),self.assertRaises(ValueError):p.validate({**d,**change})
+    def test_default_collector_domain(self):
+        d={'schema':1,'owner_phone':'12345678'}
+        self.assertEqual(p.validate(d)['collector_url'],'https://cdn.geniusapps.store/collector/history.json')
+        self.assertEqual(p.validate({**d,'collector_mode':'https'})['collector_url'],p.DEFAULT_COLLECTOR_URL)
+        with self.assertRaises(ValueError):p.validate({**d,'collector_mode':'gcs-private-relay'})
+        with tempfile.TemporaryDirectory() as td:
+            dest=Path(td)/'rendered'
+            r.render(HERE/'payload',dest,{**SETTINGS,'collector_url':p.validate(d)['collector_url']})
+            for rel in ('opt/genius-r79-sources/source_config.py','opt/genius-r79-sources/base_feed.py','opt/genius-auto-vpn-r5-admin/source_config.py'):
+                self.assertIn(p.DEFAULT_COLLECTOR_URL,(dest/rel).read_text())
     def test_gcs_authenticated(self):
         d={'schema':1,'owner_phone':'12345678','collector_url':'https://example.org/ips'}
         with patch.object(p,'metadata',return_value=b'{"access_token":"abcdefghijklmnopqrstuvw"}') as m,patch.object(p,'bounded',return_value=json.dumps(d).encode()) as b:

@@ -13,6 +13,7 @@ import urllib.request
 import urllib.parse
 
 MAX=16384
+DEFAULT_COLLECTOR_URL="https://cdn.geniusapps.store/collector/history.json"
 METADATA="http://169.254.169.254/computeMetadata/v1/"
 
 
@@ -73,8 +74,10 @@ def from_file(path):
 
 
 def validate(d):
-    if (not isinstance(d,dict) or (not {"schema","owner_phone","collector_url"}<=set(d) or not set(d)<={"schema","owner_phone","collector_url","collector_mode"}) or d["schema"]!=1
+    if (not isinstance(d,dict) or (not {"schema","owner_phone"}<=set(d) or not set(d)<={"schema","owner_phone","collector_url","collector_mode"}) or d["schema"]!=1
             or not isinstance(d["owner_phone"],str) or not re.fullmatch(r"[0-9]{8}",d["owner_phone"])
-            or not isinstance(d["collector_url"],str) or d.get("collector_mode","https") not in ("https","gcs-private-relay")):
+            or ("collector_url" in d and not isinstance(d["collector_url"],str))
+            or d.get("collector_mode","https") not in ("https","gcs-private-relay")
+            or (d.get("collector_mode")=="gcs-private-relay" and "collector_url" not in d)):
         raise ValueError("PRIVATE_CONFIG_SCHEMA")
-    return d
+    return {**d,"collector_url":d.get("collector_url",DEFAULT_COLLECTOR_URL)}
