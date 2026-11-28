@@ -28,8 +28,8 @@ trap 'rm -rf -- "$W"' EXIT
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_COUNT GIT_SSH_COMMAND GIT_ASKPASS SSH_ASKPASS
 git -C "$W" init -q
-git -C "$W" -c core.hooksPath=/dev/null fetch --depth=1 https://github.com/nurulplayconsole-svg/genius-auto-vpn.git 0fb651476580a5985f3d72491cb641486023ae90
-[[ $(git -C "$W" rev-parse FETCH_HEAD) == 0fb651476580a5985f3d72491cb641486023ae90 ]] || { echo RELEASE_PIN_MISMATCH; exit 1; }
+git -C "$W" -c core.hooksPath=/dev/null fetch --depth=1 https://github.com/nurulplayconsole-svg/genius-auto-vpn.git eb9aef44b7b7e33be3fb49aee341bc9dd925ed57
+[[ $(git -C "$W" rev-parse FETCH_HEAD) == eb9aef44b7b7e33be3fb49aee341bc9dd925ed57 ]] || { echo RELEASE_PIN_MISMATCH; exit 1; }
 git -C "$W" -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
 cd "$W"
 execmode=$1
