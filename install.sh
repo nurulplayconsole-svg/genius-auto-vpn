@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 [[ $EUID == 0 ]] || { echo ROOT_REQUIRED; exit 1; }
-[[ $# == 1 && ( $1 == --plan || $1 == --apply || $1 == --coexist-plan || $1 == --coexist-apply ) ]] || { echo 'Usage: bootstrap.sh --plan|--apply|--coexist-plan|--coexist-apply'; exit 1; }
+[[ $# == 1 && ( $1 == --plan || $1 == --apply || $1 == --coexist-plan || $1 == --coexist-apply || $1 == --coexist-auto ) ]] || { echo 'Usage: bootstrap.sh --plan|--apply|--coexist-plan|--coexist-apply|--coexist-auto'; exit 1; }
 grep -qx 'ID=ubuntu' /etc/os-release && grep -qx 'VERSION_ID="24.04"' /etc/os-release || { echo UBUNTU_24_04_REQUIRED; exit 1; }
 [[ -d /run/systemd/system ]] || { echo SYSTEMD_REQUIRED; exit 1; }
 if [[ $1 == --coexist-* ]]; then
@@ -28,8 +28,8 @@ trap 'rm -rf -- "$W"' EXIT
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_COUNT GIT_SSH_COMMAND GIT_ASKPASS SSH_ASKPASS
 git -C "$W" init -q
-git -C "$W" -c core.hooksPath=/dev/null fetch --depth=1 https://github.com/nurulplayconsole-svg/genius-auto-vpn.git eb9aef44b7b7e33be3fb49aee341bc9dd925ed57
-[[ $(git -C "$W" rev-parse FETCH_HEAD) == eb9aef44b7b7e33be3fb49aee341bc9dd925ed57 ]] || { echo RELEASE_PIN_MISMATCH; exit 1; }
+git -C "$W" -c core.hooksPath=/dev/null fetch --depth=1 https://github.com/nurulplayconsole-svg/genius-auto-vpn.git 762f13193d540614cc19a2fa8d8319274a4c4b34
+[[ $(git -C "$W" rev-parse FETCH_HEAD) == 762f13193d540614cc19a2fa8d8319274a4c4b34 ]] || { echo RELEASE_PIN_MISMATCH; exit 1; }
 git -C "$W" -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
 cd "$W"
 execmode=$1
