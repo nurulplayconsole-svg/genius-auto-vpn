@@ -26,7 +26,7 @@ ENDPOINT='8.8.4.4'
 PRIVATE='192.168.250.1'
 DENIED=(80,443,8080,65000)
 SERVER=r"""
-import selectors,socket,sys
+import json,selectors,socket,sys
 s=selectors.DefaultSelector()
 def listen(addr,port,kind):
     x=socket.socket(socket.AF_INET,kind)
@@ -34,8 +34,8 @@ def listen(addr,port,kind):
     x.setblocking(False);x.bind((addr,port))
     if kind==socket.SOCK_STREAM:x.listen(32)
     s.register(x,selectors.EVENT_READ,'listen' if kind==socket.SOCK_STREAM else 'udp')
-for addr in sys.argv[1].split(','):
-    for port in map(int,sys.argv[2].split(',')):
+for addr,ports in json.loads(sys.argv[1]).items():
+    for port in ports:
         for kind in (socket.SOCK_STREAM,socket.SOCK_DGRAM):listen(addr,port,kind)
 print('READY',flush=True)
 while True:
@@ -146,8 +146,9 @@ def exercise(version,guards,fast):
     with q.Lab('r8125-wg' if version==7 else 'r8125-l2tp') as lab:
         dev,peer=configure(lab,version,guards,fast)
         t=g.TABLES[version]
-        server=lab.start('wan',sys.executable,'-u','-c',SERVER,','.join((*PUB,ENDPOINT,PRIVATE,q.TARGET)),
-                         ','.join(map(str,(*p.PORTS,*DENIED))),pipe=True)
+        listeners={ip:[*p.PORTS,*DENIED] for ip in PUB}
+        listeners.update({ENDPOINT:[3478],PRIVATE:[3478],q.TARGET:[8080]})
+        server=lab.start('wan',sys.executable,'-u','-c',SERVER,json.dumps(listeners),pipe=True)
         need(server.line()=='READY','ECHO_SERVER')
         # Port-only gate starts closed, then gets its own lease.
         need(probe(lab,PUB,(3478,),False)==4,'CLOSED_PORT_GATE')
