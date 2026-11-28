@@ -52,6 +52,23 @@ class SharedIngress(unittest.TestCase):
                 self.assertNotIn("flush ruleset",text)
             self.assertIn("r55_sources",batch)
             self.assertIn("iifname . ip saddr @bound",v6)
+    def test_wg_management_both_32_bit_routes_are_installed_and_read_back(self):
+        fake=MagicMock()
+        fake.ip.side_effect=['','','[{"dev":"g-auto-v7"}]','[{"dev":"g-auto-v7"}]']
+        lab.probe.v7_management_routes(fake,"10.253.246.2")
+        self.assertEqual(fake.ip.call_args_list[0].args,("router","route","replace","10.253.246.1/32","dev","g-auto-v7"))
+        self.assertEqual(fake.ip.call_args_list[1].args,("edge","route","replace","10.253.246.2/32","dev","g-auto-v7"))
+        self.assertEqual(fake.ip.call_args_list[2].args,("router","-j","-4","route","get","10.253.246.1","from","10.253.246.2"))
+        fake.ip.side_effect=['','','[{"dev":"underlay"}]']
+        with self.assertRaisesRegex(lab.q.Review,"V7_MANAGEMENT_ROUTE_READBACK"):
+            lab.probe.v7_management_routes(fake,"10.253.246.2")
+    def test_v7_management_requires_two_real_replies(self):
+        fake=MagicMock()
+        fake.ex.return_value="2 packets transmitted, 2 received, 0% packet loss"
+        lab.probe.v7_management_ping(fake,"10.253.246.2")
+        fake.ex.return_value="2 packets transmitted, 1 received, 50% packet loss"
+        with self.assertRaisesRegex(lab.q.Review,"V7_MANAGEMENT_PING_2_OF_2"):
+            lab.probe.v7_management_ping(fake,"10.253.246.2")
     def test_lab_probe_can_accept_pure_explicit_builders(self):
         with patch.object(lab.probe,"exact_v7") as v7,patch.object(lab.probe,"exact_v6") as v6:
             lab.probe.qualify("r81wan",v7_guard="A",v7_batch="B",v6_guard="C")

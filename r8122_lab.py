@@ -5,6 +5,7 @@ Only temporary benchmark/private lab network namespaces, synthetic peers,
 synthetic certificates and local echo payloads. No host network writes,
 production router calls, certbot, DNS changes, service restarts or backup writes.
 """
+import argparse
 import ast
 import json
 import os
@@ -251,6 +252,9 @@ def fast_lab():
     emit("STAGED_EXACT_DIRECTIONAL_FASTTRACK_KERNEL_LAB")
 
 def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--fasttrack-only',action='store_true',help='Resume after the previously passed shared ingress lab; fresh synthetic FastTrack namespaces only')
+    args=parser.parse_args()
     need(os.geteuid()==0,"ROOT_REQUIRED")
     os.umask(0o077)
     signal.signal(signal.SIGTERM,lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
@@ -264,8 +268,10 @@ def main():
     need(any(x.get("local")==https.LOCAL for row in addresses for x in row.get("addr_info",[])),"SOURCE_ADDRESS_REVIEW")
     forward=Path("/proc/sys/net/ipv4/ip_forward").read_text()
     render.check_payload(HERE/"payload")
-    emit("LAB_STAGE","SHARED_INGRESS")
-    shared_lab()
+    if args.fasttrack_only:emit("SHARED_INGRESS_LAB","NOT_REPEATED_PREVIOUS_PASS_REQUIRED")
+    else:
+        emit("LAB_STAGE","SHARED_INGRESS")
+        shared_lab()
     emit("LAB_STAGE","STAGED_DIRECTIONAL_FASTTRACK")
     fast_lab()
     need(Path("/proc/self/ns/net").stat().st_ino==host and Path("/proc/sys/net/ipv4/ip_forward").read_text()==forward,
@@ -274,7 +280,7 @@ def main():
     emit("ROUTER_CONFIGURATION_WRITES","0")
     emit("SERVICE_RESTARTS","0")
     emit("ACTUAL_TARGET_INSTALLATION","DEFERRED")
-    print("RESULT=R81_22_ISOLATED_SHARED_NETWORK_AND_FASTTRACK_LAB_PASS",flush=True)
+    print("RESULT=R81_22A_FASTTRACK_ONLY_LAB_PASS" if args.fasttrack_only else "RESULT=R81_22_ISOLATED_SHARED_NETWORK_AND_FASTTRACK_LAB_PASS",flush=True)
 
 if __name__=="__main__":
     try:main()

@@ -76,6 +76,20 @@ def exact_v6(guard=None):
                 q.emit('R76_V6_MANAGEMENT_WITH_'+name.upper()+'_CLOSED','PASS')
         q.emit('R76_V6_EXACT_GATE','PASS')
 
+def v7_management_routes(lab,peer):
+    # Both lab WG addresses are /32. The WG AllowedIPs authorize traffic,
+    # but wg set does not install an IP route to the remote /32. Without the
+    # router-side return route, the final management ping has no reply path.
+    lab.ip('router','route','replace','10.253.246.1/32','dev','g-auto-v7')
+    lab.ip('edge','route','replace',peer+'/32','dev','g-auto-v7')
+    for role,dst,src in (('router','10.253.246.1',peer),('edge',peer,'10.253.246.1')):
+        result=json.loads(lab.ip(role,'-j','-4','route','get',dst,'from',src))
+        q.need(len(result)==1 and result[0].get('dev')=='g-auto-v7','V7_MANAGEMENT_ROUTE_READBACK')
+
+def v7_management_ping(lab,peer):
+    raw=lab.ex('edge','ping','-q','-I','10.253.246.1','-c','2','-W','2',peer,timeout=6)
+    q.need(re.search(r'2 packets transmitted, 2 received',raw) is not None,'V7_MANAGEMENT_PING_2_OF_2')
+
 def exact_v7(guard=None,batch=None):
     if guard is None or batch is None:
         sys.path.insert(0,R55)
@@ -90,7 +104,7 @@ def exact_v7(guard=None,batch=None):
             lab.ip(role,'link','set',old,'name','g-auto-v7')
             lab.ip(role,'link','set','g-auto-v7','up')
         lab.ip('router','route','replace','198.18.10.0/24','dev','g-auto-v7')
-        lab.ip('edge','route','replace',peer+'/32','dev','g-auto-v7')
+        v7_management_routes(lab,peer)
         lab.nft(guard)
         lab.nft(fresh.perimeter_text(q.WAN))
         lab.nft(batch)
@@ -117,6 +131,8 @@ add element inet {V7} r55_destinations {{ {q.TARGET} timeout 60s }}
         q.need(c.line()=='READY','CLIENT')
         base=lab.traffic(c,40);q.emit('R76_V7_BASELINE',base)
         q.need(base['udp_echo']==40 and base['tcp_echo']==40,'BASELINE')
+        v7_management_ping(lab,peer)
+        q.emit('R76_V7_MANAGEMENT_ROUTE_AND_BASELINE','PASS')
         lab.nft(draft(7,"g-auto-v7"))
         q.emit('R76_V7_WARMUP',lab.traffic(c,12))
         after=lab.traffic(c,80);q.emit('R76_V7_FAST',after)
@@ -143,7 +159,7 @@ print('NEW_CONNECTIONS_DENIED')
         lab.nft(f'flush set inet {V7} r36_armed\n')
         z=lab.fenced(c,s);q.emit('R76_V7_REVOKED',z)
         q.need(z=={'outbound_echo':0,'inbound_push':0,'tcp_echo':0},'REVOKE_BYPASS')
-        lab.ex('edge','ping','-I','10.253.246.1','-c','2','-W','2',peer,timeout=6)
+        v7_management_ping(lab,peer)
         q.emit('R76_V7_LOCAL_MANAGEMENT_WHILE_UNARMED','PASS')
         q.emit('R76_V7_EXACT_GATE','PASS')
 

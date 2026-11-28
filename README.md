@@ -385,3 +385,26 @@ Do not run the deployment installer on the current source. Do not activate
 both hosts with duplicate identities. Actual target delivery, provisioning,
 HTTPS CA, router reconnect and target FastTrack remain deferred until a new
 VPS is available.
+
+### R81.22A — isolated FastTrack resume only
+
+Actual source R81.22 live HTTPS, all six routers (four v7 and two v6) at
+90 prefixes with all gates/API/sync healthy, and source directional
+FastTrack ownership passed. Actual isolated shared HTTPS (SNI/PROXY and
+HTTP-01), UDP ingress for 1701/51826 with unrelated UDP 51824 intact, and
+firewall scope/cleanup also passed. The v7 lab returned every 80 UDP
+and 80 TCP message on the directional fastpath (0 slow outbound,
+160 slow replies); new traffic after withdrawal and traffic after
+revocation were denied. Its final management ping failed, before
+the v6 lab started. The lab peers have /32 addresses and the router
+fixture lacked an IP route to the synthetic server's /32 despite
+WireGuard AllowedIPs authorizing it. R81.22A installs and reads back
+the explicit two routes in the disposable namespace only, and requires
+two actual ICMP replies both before offload and after revocation.
+No runtime firewall or production routing rule was relaxed.
+
+Run `python3 -B r8122_lab.py --fasttrack-only` on the original source using
+the pinned R81.22A revision to resume only this incomplete lab; do not
+rerun the successful source readback/shared ingress or apply installation.
+Both v7 and v6 isolated checks must pass before closing the staged
+qualification. Actual target-network/kernel qualification remains separate.
