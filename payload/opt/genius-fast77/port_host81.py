@@ -150,10 +150,11 @@ def coverage(v,items,ttl=LEASE):
         need(peer not in out and e.get('timeout') in (ttl,ttl*1000) and 0<e.get('expires',0)<=e['timeout'],'PORT_HOST_READY_TTL')
         out[peer]=dev
     return out
-def replace(v,fast,mapping,ttl=LEASE):
+def replace(v,fast,mapping,ttl=LEASE,require_enabled=False):
     with fast.lock():
         need(present(v,fast.rows(v)),'PORT_HOST_MISSING')
         try:
+            if require_enabled:need(enabled(),'PORT_ENABLE_MARKER_WITHDRAWN')
             fast.apply(ready_batch(v,mapping,ttl))
             need(present(v,fast.rows(v)) and coverage(v,elements(v,fast),ttl)==mapping,'PORT_HOST_READY_READBACK')
         except Exception:

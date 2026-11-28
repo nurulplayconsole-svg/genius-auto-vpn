@@ -199,3 +199,29 @@ RouterOS disabled-resource staging or the real-packet qualification.
 No credentials are read or output. A kernel PASS is not live activation.
 Migration and source-specific rollback, recovery enablement and the
 production cutover/readback still require qualification.
+
+### R81.25I — exact live-source adapter and supervised activation
+
+R81.25H on the actual source kernel passed both v6 and v7 create, lease,
+projection, withdrawal and cleanup checks. No old packet or disabled-stage
+test is repeated. The user supplied exact live diffs; reconstructed source
+SHA256 matches all three installed source files. Source overrides retain
+the strict R53 recovery requirement, endpoint domain migration journal,
+and R77.2 phone-pool-aware fingerprint plus source topology. The target
+R81 controller remains distinct.
+
+`source_port_activate81.py --apply` requires the ten exact hashes and
+current six-router original routing, backs up code under a root-only
+directory, stops only R55/R71 timer/R77 while swapping code, starts with
+port policy disabled, verifies original routing, then creates the marker.
+It waits for fresh v7/v6 controller reports, six active journal readbacks,
+independent host leases and FastTrack reattachment. It reports live packet
+counters separately (zero counters are not proof of application traffic).
+A failed activation removes the marker and retains newer journal-capable
+code until known resources are withdrawn and original routing verified.
+The same pinned command with `--rollback` can resume rollback. A source
+drift/precondition failure does not alter source files or services.
+
+A successful readback is not an end-to-end claim about all customer apps.
+New VPS installer promotion remains a separate release step after live
+source success; no old installer or main branch is changed here.

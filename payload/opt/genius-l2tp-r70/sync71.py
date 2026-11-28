@@ -104,7 +104,8 @@ def cycle():
         try:
             if ports.enabled():
                 ports.ensure(6,portfast)
-                ports.prune(6,portfast,{f.peer(x['slot']):links[f.peer(x['slot'])] for x in eligible})
+                prior_port={(x['slot'],x.get('gen')) for x in old.get('rows',[]) if x.get('port_ready') is True and x.get('status')=='SYNCED'}
+                ports.prune(6,portfast,{f.peer(x['slot']):links[f.peer(x['slot'])] for x in eligible if (x['slot'],x['api']['gen']) in prior_port})
                 port_enabled=True
             elif ports.present(6,portfast.rows(6)):ports.close(6,portfast)
         except Exception as exc:print('R8125_V6_HOST_REVIEW='+type(exc).__name__,flush=True)
@@ -123,12 +124,12 @@ def cycle():
         replace(good,targets,ttl)
         portgood={x['ip']:good[x['ip']] for x in results if x.get('port_ready') is True and x['ip'] in good}
         if port_enabled:
-            try:ports.replace(6,portfast,portgood)
+            try:ports.replace(6,portfast,portgood,require_enabled=True)
             except Exception as exc:
                 portgood={};print('R8125_V6_HOST_REVIEW='+type(exc).__name__,flush=True)
         result={'updated':int(time.time()),'lease_until':int(time.time())+ttl,'prefixes':len(targets),'revision':rev,'feed_age_seconds':age,'enrolled':len(rows),'ready':len(eligible),'synced':len(good),'review':sum(x['status']=='REVIEW' for x in results),'waiting':len(rows)-len(eligible)+sum(x['status']=='WAITING' for x in results),'rows':results}
         result['status']='REVIEW' if result['review'] else 'SYNCED' if good else 'WAITING'
-        result.update(port_policy_enabled=port_enabled,port_synced=len(portgood),port_review=len(good)-len(portgood) if port_enabled else 0)
+        result.update(port_policy_enabled=port_enabled,port_synced=len(portgood),port_review=len(good)-len(portgood) if port_enabled else 0,port_review_reasons=sorted({r.get('port_review') for r in results if isinstance(r.get('port_review'),str)}))
         report(result)
     print('R71_STATUS='+json.dumps({k:v for k,v in result.items() if k!='rows'},separators=(',',':')),flush=True)
 def main():

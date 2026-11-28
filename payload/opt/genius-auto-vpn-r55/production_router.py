@@ -332,7 +332,7 @@ class Router:
         self.j['pending']=None;self.save()
     def port_engine(self):
         return port.Runtime(self.j,self.save,lambda k:self.read((k,))[k],self.call,self.guard,self.lists,
-            prepare=self.prepare_ports,nat_anchor=self.j.get('nat_anchor'),rules=lambda:self.read(('R67_RULE',))['R67_RULE'])
+            prepare=self.prepare_ports,nat_anchor=self.j.get('nat_anchor'),rules=lambda:self.read(('R67_RULE',))['R67_RULE'],finish_withdraw=self.finish_port_withdraw)
     def prepare_ports(self):
         p=port.state(self.j)
         if not p['expanded']:
@@ -343,13 +343,18 @@ class Router:
     def prefix_allowed(self,prefixes):
         p=port.state(self.j)
         return '0.0.0.0/0' if p and p.get('expanded') else ','.join((GATEWAY,*prefixes))
-    def withdraw_ports(self):
-        p=port.state(self.j)
-        if not p:return
+    def finish_port_withdraw(self,p):
+        if not p.get('expanded'):return
+        # Restore peer capability while the durable port journal still exists.
+        # An interrupted restore is then recovered as an exact base edit.
+        want=','.join((GATEWAY,*self.routes())) if self.routes() else self.j['original_peer']['allowed-address']
+        self.base_edit('PEER','allowed-address',want)
         prev=p.get('ft_before')
-        self.port_engine().withdraw()
-        self.base_edit('PEER','allowed-address',','.join((GATEWAY,*self.routes())))
-        if self.j['fasttrack'] and prev is not None:self.base_edit('FILTER','connection-mark',prev)
+        if self.j['fasttrack']:
+            if prev is not None:self.base_edit('FILTER','connection-mark',prev)
+            else:self.restore_fasttrack()
+    def withdraw_ports(self):
+        if port.state(self.j):self.port_engine().withdraw()
     def sync(self,p,server,desired,port_enabled=False):
         desired=canonical(desired);self.guard();self.peer_row=p;self.server_key=server
         self.j=self.s.load()

@@ -32,6 +32,7 @@ def valid_row(k,r,f,disabled=None):
     if disabled is not None:need(r.get('disabled','false')==disabled,'PORT_OBJECT_DISABLED')
     need(all(equal(a,r.get(a),v) if a!='disabled' else r.get(a,'false')==v for a,v in f.items()),'PORT_OBJECT_FIELDS')
     need(r.get('dynamic','false')==('true' if k=='LEASE' else 'false'),'PORT_OBJECT_DYNAMIC')
+    if f.get('disabled')=='false':need(r.get('invalid','false')=='false','PORT_OBJECT_INVALID')
     if k=='ROUTE':
         if f.get('disabled')=='false':need(r.get('active')=='true','PORT_ROUTE_INACTIVE')
         else:need(r.get('active','false')!='true','PORT_ROUTE_NOT_INERT')
@@ -65,9 +66,10 @@ def state(j):
     return p
 
 class Runtime:
-    def __init__(self,j,save,read,write,guard,lists,prepare=lambda:None,nat_anchor=None,rules=None):
+    def __init__(self,j,save,read,write,guard,lists,prepare=lambda:None,nat_anchor=None,rules=None,finish_withdraw=lambda p:None):
         self.j,self.save,self.read,self.write,self.guard,self.lists=j,save,read,write,guard,lists
         self.prepare,self.nat_anchor,self.rules=prepare,nat_anchor,rules
+        self.finish_withdraw=finish_withdraw
     @property
     def p(self):return state(self.j)
     def row(self,k,f):
@@ -85,6 +87,13 @@ class Runtime:
     def checked(self,k,row,f):
         need(row is not None,'PORT_ADD_MISSING');valid_row(k,row,f)
         return stable(k,row)
+    def wait_checked(self,k,f):
+        for delay in (0,.15,.35,.75,1.5,3):
+            if delay:time.sleep(delay)
+            r=self.row(k,f)
+            try:return self.checked(k,r,f)
+            except (ValueError,KeyError):
+                if delay==3:raise
     def resolve(self):
         """A fresh authenticated snapshot reconciles only exact pending intent.
         No unknown active object or third-party rule is ever removed."""
@@ -161,7 +170,7 @@ class Runtime:
             from r8125_disabled_stage import dangling_table_references
             need(not dangling_table_references(self.read('TABLE'),self.rules()),'PORT_DANGLING_TABLE')
         self.mutate(k,'add',args,{'index':i})
-        r=self.row(k,f);a['row']=self.checked(k,r,f);self.done()
+        a['row']=self.wait_checked(k,f);self.done()
         if k=='TABLE' and self.rules:
             need(not any(r.get('table') in (f['name'],a['row']['.id']) for r in self.rules()),'PORT_TABLE_REBOUND')
     def enable(self,i):
@@ -171,7 +180,7 @@ class Runtime:
         if r.get('disabled','false')=='false':
             valid_row(k,r,dict(f,disabled='false'));return
         self.mutate(k,'set',{'.id':r['.id'],'disabled':'false'},{'index':i,'disabled':'false'})
-        r=self.row(k,f);new=self.checked(k,r,dict(f,disabled='false'))
+        new=self.wait_checked(k,dict(f,disabled='false'))
         need(all(new.get(a)==b for a,b in self.p['objects'][i]['row'].items() if a!='disabled'),'PORT_ENABLE_FIELDS_DRIFT')
         a['row']=new;self.done()
     def leases(self):
@@ -218,6 +227,7 @@ class Runtime:
             self.mutate(k,'remove',{'.id':old['.id']},{'index':i})
             need(not self.row(k,f),'PORT_REMOVE_READBACK');a['row']=None;self.done()
         need(not self.leases(),'PORT_FINAL_LEASE')
+        self.finish_withdraw(p)
         self.j.pop('port81');self.save()
     def sync(self,version,draft):
         self.resolve()
@@ -227,7 +237,14 @@ class Runtime:
             old=[{k:a[k] for k in ('kind','fields')} for a in p['objects']]
             if p['phase']=='WITHDRAW' or old!=desired(draft) or p['coverage']!=list(draft['timed_static_admission_prefixes']):
                 self.withdraw();p=None
-        if not p:self.new(version,draft)
+        if not p:
+            tag=draft['separate_mark']
+            for k in KEYS:
+                if version==6 and k=='TABLE':continue
+                need(not any(tag in str(x) for r in self.read(k) for x in r.values()),'PORT_NEW_TAG_COLLISION')
+            need(not self.lists(draft['lease_list']),'PORT_NEW_LEASE_COLLISION')
+            self.new(version,draft)
+            self.project(self.rows())
         p=self.p
         # Create all inert resources before enabling the peer capability,
         # then enable route/NAT/rules with no admission until complete.
@@ -243,7 +260,7 @@ class Runtime:
         portids=[a['row']['.id'] for a in p['objects'] if a['kind']=='MANGLE']
         known=self.j.get('objects',[])
         prior=[a['id'] for a in known if a.get('kind')=='MANGLE'] if isinstance(known,list) else [a['row']['.id'] for a in known.values() if a.get('path')==PATHS['MANGLE']]
-        need(all(x in indices for x in prior+portids) and (not prior or max(indices[x] for x in prior)<min(indices[x] for x in portids)),'PORT_MANGLE_PRIORITY')
+        need(all(x in indices for x in prior+portids) and [indices[x] for x in portids]==sorted(indices[x] for x in portids) and (not prior or max(indices[x] for x in prior)<min(indices[x] for x in portids)),'PORT_MANGLE_PRIORITY')
         if self.nat_anchor:
             rows=self.read('NAT');indices={r.get('.id'):i for i,r in enumerate(rows)}
             need(self.nat_anchor in indices and all(a['row']['.id'] in indices and indices[a['row']['.id']]<indices[self.nat_anchor] for a in p['objects'] if a['kind']=='NAT'),'PORT_NAT_PRIORITY')

@@ -55,7 +55,7 @@ def worker(mode):
     marker='INVENTORY_JSON=' if mode=='inventory' else 'SYNC_JSON='
     lines=[x for x in p.stdout.splitlines() if x.startswith(marker)]
     for x in p.stdout.splitlines():
-        if x.startswith(('PEER_SYNC_PASS ','PEER_SYNC_REVIEW=','R55_WORKER_ERROR=')):emit(x)
+        if x.startswith(('PEER_SYNC_PASS ','PEER_SYNC_REVIEW=','R55_WORKER_ERROR=','R8125_V7_PORT_REVIEW=')):emit(x)
     need(p.returncode==0 and len(lines)==1,'WORKER_FAILED_'+mode.upper())
     return json.loads(lines[0][len(marker):])
 def eligible(rows):
@@ -105,7 +105,11 @@ def tick(host):
     try:
         if ports.enabled():
             ports.ensure(7,portfast)
-            ports.prune(7,portfast,{p['ip']:'g-auto-v7' for p in enabled})
+            # A reallocated address must not inherit a former binding's lease.
+            prev_path=RUN/'port-bindings.json'
+            try:prev=json.loads(prev_path.read_text())
+            except FileNotFoundError:prev={}
+            ports.prune(7,portfast,{p['ip']:'g-auto-v7' for p in enabled if prev.get(p['ip'])==p['binding']})
             port_enabled=True
         elif ports.present(7,portfast.rows(7)):ports.close(7,portfast)
     except Exception as exc:
@@ -125,11 +129,13 @@ def tick(host):
         host.replace([p['ip'] for p in peers],[p['ip'] for p in enabled if p['binding'] in good],targets)
     port_good={r['binding'] for r in report if r.get('port_ready') is True}&good
     if port_enabled:
-        try:ports.replace(7,portfast,{p['ip']:'g-auto-v7' for p in enabled if p['binding'] in port_good})
+        try:
+            ports.replace(7,portfast,{p['ip']:'g-auto-v7' for p in enabled if p['binding'] in port_good},require_enabled=True)
+            atomic(RUN/'port-bindings.json',{p['ip']:p['binding'] for p in enabled if p['binding'] in port_good})
         except Exception as exc:
             port_good=set();emit('R8125_V7_HOST_REVIEW='+type(exc).__name__)
     summary={'updated':int(time.time()),'prefixes':len(targets),'feed_age_seconds':age,'revision':revision,'enrolled_managed':len(peers),'ready':len(ready),'synced':len(good),'waiting':len(peers)-len(ready),'review':len(ready)-len(passed),'paused':sum(p['paused'] for p in peers),'retirement_requested':sum(p.get('retire',False) for p in peers),'draining':sum(max(0,r.get('draining',0)) for r in report if r.get('ok') is True),'unknown_drain':sum(r.get('draining')==-1 for r in report),'status':'REVIEW' if len(passed)!=len(ready) else ('WAITING' if not ready else ('SYNCED' if enabled else 'PAUSED'))}
-    summary.update(port_policy_enabled=port_enabled,port_synced=len(port_good),port_review=len(enabled)-len(port_good) if port_enabled else 0)
+    summary.update(port_policy_enabled=port_enabled,port_synced=len(port_good),port_review=len(enabled)-len(port_good) if port_enabled else 0,port_review_reasons=sorted({r.get('port_review') for r in report if isinstance(r.get('port_review'),str)}))
     atomic(STATE/'status.json',summary)
     emit('R55_STATUS='+json.dumps(summary,separators=(',',':')))
     # Reporting errors never invalidate or interrupt an accepted routing tick.

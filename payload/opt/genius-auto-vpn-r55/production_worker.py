@@ -87,6 +87,7 @@ def main():
     for r in report:
         if r['ok']:print('PEER_SYNC_PASS ROUTES=%d ADMITTED=%d DRAINING=%d'%(r['routes'],r['admitted'],r['draining']),flush=True)
         else:print('PEER_SYNC_REVIEW='+r['reason'],flush=True)
+        if r.get('port_ready') is False:print('R8125_V7_PORT_REVIEW='+str(r.get('port_review','UNKNOWN')),flush=True)
     print('SYNC_JSON='+json.dumps(report,separators=(',',':')),flush=True)
 
 if __name__=='__main__':
