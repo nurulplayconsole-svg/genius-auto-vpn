@@ -191,3 +191,23 @@ open the documented TCP 80/443 and UDP 1701/51826 ingress on the target
 provider before use if required. The installer does not possess arbitrary
 cloud account credentials. Retain the previous verified backup and
 source until end-to-end migration is qualified.
+
+## R81.14-R81.15 domain continuity
+
+Source live migration evidence: all four existing v7 peers and their ownership
+journals were verified with the permanent hostname. Both existing v6 peers
+received an exact owned `genius-r81-l2tp-dns-{slot}` scheduler via their existing
+authorized API. Router readback showed enabled, run-count=1, and the expected DNS
+success log for both. No tunnel service restart. These results prove execution
+with the present A record, not re-resolution after a real server IP change.
+
+The target enrollment template now uses the identical bounded scheduler event
+and recurring midnight-based 1-minute schedule. It creates the scheduler before
+starting the L2TP client. `source_v6_enrollment.py --apply` updates only the
+attested source v6 command builder, briefly restarts its enrollment broker and
+rolls back on failed health verification. No router write or tunnel/routing
+restart. New enrollment commands retain the 2500-character panel limit.
+
+Source state backup must be refreshed and checked after the v7 journal
+migration. Source domain/HTTPS without a port and independent collector producer
+are separate checks; actual target installation and migration are unqualified.

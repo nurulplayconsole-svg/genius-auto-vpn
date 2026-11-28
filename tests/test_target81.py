@@ -59,11 +59,21 @@ class Target(unittest.TestCase):
             'login':lambda n:'genius-r70-2','LOCAL':'10.253.247.1','PUBLIC':'203.0.113.1',
             'DOMAIN':'bgp.geniusapps.store','DNS_SCHED':'genius-r81-l2tp-dns'}
         exec(src,ns)
-        blocks=ns['commands'](2,'0'*64)
-        merged='{\n'+'\n'.join(x.strip()[1:-1].strip() for x in blocks)+'\n}'
-        self.assertLess(len(merged),2500)
-        self.assertIn('[:resolve "bgp.geniusapps.store"]',merged)
-        self.assertIn('policy=read,write,test',merged)
-        self.assertIn('connect-to=$remote',merged)
-        self.assertIn('\\$x',merged)
-        self.assertIn('R81_DNS_SCHED_EXISTS',blocks[0])
+        import source_v6_dns as dns
+        for slot in (2,3,151):
+            ns['peer']=lambda n:'10.253.247.'+str(n)
+            ns['login']=lambda n:'genius-r70-'+str(n)
+            blocks=ns['commands'](slot,'0'*64)
+            merged='{\n'+'\n'.join(x.strip()[1:-1].strip() for x in blocks)+'\n}'
+            self.assertLess(len(merged),2500)
+            self.assertIn('[:resolve "bgp.geniusapps.store"]',merged)
+            self.assertIn('policy=read,write,test',merged)
+            self.assertIn('start-time=00:00:00',merged)
+            self.assertIn('connect-to=$remote',merged)
+            self.assertIn('R81_DNS_SCHED_EXISTS',blocks[0])
+            self.assertLess(merged.index('/system scheduler add'),merged.index('/interface l2tp-client add'))
+            if slot in dns.SLOTS:
+                import re
+                event=re.search(r' on-event="(.*?)" comment="GENIUS-R81-L2TP-DNS"',merged).group(1)
+                unquoted=re.sub(r'\\(.)',r'\1',event)
+                self.assertEqual(unquoted,dns.script(slot))

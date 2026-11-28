@@ -115,7 +115,7 @@
   "opt/genius-l2tp-r70/api_read.py": "3aa6c3a6eb8339978285a9317075cf35067d21c04174acd88625e19bede2731a",
   "opt/genius-l2tp-r70/broker.py": "1054e5ebfce5b338071189a98efbdd5163d381b8a139651fbfbfa7743330c05e",
   "opt/genius-l2tp-r70/cli.py": "2094ca3d357537e0711b1971d685e06f16a8b577d7445e5ac1958eaa168858e0",
-  "opt/genius-l2tp-r70/fleet.py": "a252e2a5c5847def37c323b2abcbc2fbe9876ba7d31069288f915161411f8026",
+  "opt/genius-l2tp-r70/fleet.py": "103747b9ca9ab07417aa38c98dcf5772c9154ae9e55edc9d0a57ca28c74245bf",
   "opt/genius-l2tp-r70/route71.py": "17674daeb9fadcc2c7b9ac29fe4504b0958ff34d127e0e10b6df7b2022881dc6",
   "opt/genius-l2tp-r70/sync71.py": "16cee034b284ccb90826e00b4cff1b8555d457488ce5174f3dd5dd9a296f0741",
   "opt/genius-r73-telemetry/telemetry73.py": "c7f82b77f1d43581a8001c5b501bcf74d51921226eee958937c47b7e89b4ac6f",

@@ -85,13 +85,13 @@ def commands(n,pw):
 }'''
     # RouterOS v6 connect-to is numeric. Resolve once, then a narrowly
     # scoped periodic scheduler updates only this exact owned L2TP client.
-    script=':do { :local p [:resolve "'+DOMAIN+'"]; :local x [/interface l2tp-client find where name="'+name+'" and comment="GENIUS-R70-L2TP" and user="'+login(n)+'"]; :if ([:len $x] = 1) do={ :if ([/interface l2tp-client get $x connect-to] != $p) do={ /interface l2tp-client set $x connect-to=$p; }; }; } on-error={ :log warning "GENIUS-R81-DNS-RETRY"; }'
+    script=':do { :local x [/interface l2tp-client find where name="genius-l2tp-r70" and comment="GENIUS-R70-L2TP" and user="genius-r70-@SLOT@"]; :if ([:len $x] != 1) do={ :error "R81_DNS_BINDING"; }; :if ([/interface l2tp-client get $x disabled] = true) do={ :error "R81_DNS_DISABLED"; }; :local p [:resolve "bgp.geniusapps.store"]; :if ([:typeof $p] != "ip") do={ :error "R81_DNS_IPV4"; }; :if (($p in 0.0.0.0/8) || ($p in 10.0.0.0/8) || ($p in 100.64.0.0/10) || ($p in 127.0.0.0/8) || ($p in 169.254.0.0/16) || ($p in 172.16.0.0/12) || ($p in 192.0.0.0/24) || ($p in 192.0.2.0/24) || ($p in 192.168.0.0/16) || ($p in 198.18.0.0/15) || ($p in 198.51.100.0/24) || ($p in 203.0.113.0/24) || ($p in 224.0.0.0/3)) do={ :error "R81_DNS_NONPUBLIC"; }; :if ([/interface l2tp-client get $x connect-to] != $p) do={ /interface l2tp-client set $x connect-to=$p; }; :local y [/system scheduler find where name="genius-r81-l2tp-dns-@SLOT@"]; :if ([:len $y] = 1) do={ :if ([/system scheduler get $y run-count] < 3) do={ :log info "GENIUS-R81-DNS-OK-@SLOT@"; }; }; } on-error={ :log warning "GENIUS-R81-DNS-RETRY-@SLOT@"; }'.replace('@SLOT@',str(n))
     quoted='"'+script.replace('\\','\\\\').replace('"','\\"').replace('$','\\$')+'"'
     b='''{
 :local remote [:resolve "'''+DOMAIN+'''"];
 :if ($remote != [:toip "'''+PUBLIC+'''"]) do={:error "R81_DNS_REVIEW"};
+/system scheduler add name="'''+scheduler+'''" interval=1m start-time=00:00:00 policy=read,write,test on-event='''+quoted+''' comment="GENIUS-R81-L2TP-DNS";
 /interface l2tp-client add name='''+name+''' connect-to=$remote'''+''' user='''+login(n)+''' password="'''+pw+'''" use-ipsec=no allow=chap profile=default add-default-route=no use-peer-dns=no max-mtu=1400 max-mru=1400 disabled=no comment="GENIUS-R70-L2TP";
-/system scheduler add name="'''+scheduler+'''" interval=1m start-time=startup policy=read,write,test on-event='''+quoted+''' comment="GENIUS-R81-L2TP-DNS";
 :put "R70_L2TP_CLIENT_CREATED";
 }'''
     # User asked three blocks historically; third is read-only status, no API or routing edits.
