@@ -22,8 +22,44 @@ def enabled(r):
 
 def name(n):
     # These are RouterOS API attribute values, not shell/CLI fragments.
-    # UTF-8 interface names are allowed; control/negation/list syntax is not.
-    return isinstance(n,str) and 0<len(n.encode())<=128 and n.isprintable() and not n.startswith(('*','!')) and ',' not in n
+    # UTF-8 literal names are allowed; control and negation/ID prefixes are not.
+    return isinstance(n,str) and 0<len(n.encode())<=128 and no_wire_controls(n) and not n.startswith(('*','!'))
+
+def no_wire_controls(n):
+    return all(ord(c)>=32 and not 127<=ord(c)<=159 for c in n)
+
+def id_key(s):
+    return s.upper() if isinstance(s,str) and re.fullmatch(r'\*[0-9a-fA-F]+',s) else s
+
+def reference_index(topo):
+    """Read-back name/ID mapping, not an assumed RouterOS identifier."""
+    basic=topo['R67_IF'];detail=topo.get('R8125_IF_ID')
+    ifaces={r['name']:r for r in basic}
+    need(len(ifaces)==len(basic),'V7_INTERFACE_DUPLICATE')
+    if detail is None:return ifaces,{},False
+    keys=('name','type','running','disabled')
+    def projection(rows):
+        return sorted(tuple(r.get(k,'') for k in keys) for r in rows)
+    need(projection(basic)==projection(detail),'V7_INTERFACE_SNAPSHOT_DRIFT')
+    ids={}
+    for row in detail:
+        x=id_key(row.get('.id'))
+        need(isinstance(x,str) and x and x not in ids,'V7_INTERFACE_ID_READBACK')
+        ids[x]=row['name']
+    return ifaces,ids,True
+
+def resolve_ref(ref,ifaces,ids):
+    if ref in ifaces:return ref
+    return ids.get(id_key(ref))
+
+def safe_selector(n):
+    # Exact printable names are a single structured API attribute, including
+    # when a literal name contains a comma. No CLI string is constructed.
+    need(isinstance(n,str) and bool(n),'V7_SCOPE_NAME_EMPTY')
+    need(len(n.encode())<=128,'V7_SCOPE_NAME_LENGTH')
+    need(no_wire_controls(n),'V7_SCOPE_NAME_WIRE_CONTROL')
+    need(not n.startswith(('!','*')),'V7_SCOPE_NAME_RESERVED_PREFIX')
+    return n
 
 def subtract(base,excluded):
     result=[ip.IPv4Network(x) for x in base]
@@ -46,7 +82,7 @@ def foreign_exclusions(routes,owned,addresses):
         if n.prefixlen:nets.append(n)
     return tuple(str(x) for x in ip.collapse_addresses(nets))
 
-def scopes_v7(rows,topo,scope):
+def scopes_v7(rows,topo,scope,diagnostics=None):
     legacy=scope=={'list':'LAN'}
     # A pre-R67 LAN interface list can legitimately contain many physical
     # ports, unlike an inferred R67 scope (which is limited to eight L3
@@ -56,25 +92,54 @@ def scopes_v7(rows,topo,scope):
     if 'R8125_LIST' in topo:
         need(sorted((r.get('list',''),r.get('interface','')) for r in members)==
              sorted((r.get('list',''),r.get('interface','')) for r in rows['LIST']),'V7_LIST_DRIFT')
+    ifaces,ids,complete=reference_index(topo)
+    # Older member rows may contain a RouterOS internal ID instead of a
+    # name. Resolve against the complete stable readback. An orphan ID has
+    # no current interface to select; never delete or route to such a member.
+    if diagnostics is None:diagnostics={}
+    diagnostics.update({'resolved_id_members':0,'orphan_id_members':0,
+                        'skipped_inactive_members':0,'literal_comma_members':0})
+    def list_refs(label):
+        found=set()
+        for m in members:
+            if (m.get('list')!='LAN' if label=='lan' else m.get('list','').casefold()!=label):continue
+            if not enabled(m):
+                diagnostics['skipped_inactive_members']+=1
+                continue
+            ref=m.get('interface','')
+            dev=resolve_ref(ref,ifaces,ids)
+            if dev is None:
+                need(complete and isinstance(ref,str) and re.fullmatch(r'\*[0-9A-Fa-f]+',ref),
+                     'V7_LIST_REFERENCE_UNRESOLVED')
+                diagnostics['orphan_id_members']+=1
+                continue
+            if dev!=ref:diagnostics['resolved_id_members']+=1
+            if ',' in dev:diagnostics['literal_comma_members']+=1
+            found.add(dev)
+        return found
     if legacy:
-        interfaces=sorted({r['interface'] for r in members if r.get('list')=='LAN' and enabled(r)})
+        interfaces=sorted(list_refs('lan'))
         need(0<len(interfaces)<=128,'V7_LAN_LIST_COUNT')
     else:
         interfaces=scope['interfaces']
         need(0<len(interfaces)<=8,'V7_EXPLICIT_SCOPE_COUNT')
-    need(len(set(interfaces))==len(interfaces) and all(name(i) for i in interfaces),'V7_SCOPE_INTERFACE_NAME')
-    ifaces={r['name']:r for r in topo['R67_IF']}
-    need(len(ifaces)==len(topo['R67_IF']),'V7_INTERFACE_DUPLICATE')
-    need(all(dev in ifaces for dev in interfaces),'V7_SCOPE_INTERFACE_UNRESOLVED')
+        need(len(set(interfaces))==len(interfaces) and all(name(i) and i in ifaces for i in interfaces),
+             'V7_EXPLICIT_INTERFACE_REVIEW')
     vrfs=topo['R67_VRF']
     need(len(vrfs)==1 and vrfs[0].get('name','main')=='main' and vrfs[0].get('interfaces')=='all'
          and enabled(vrfs[0]),'V7_VRF')
     allnets={}
     for a in rows['ADDR']:
         if enabled(a):
-            allnets.setdefault(a['interface'],[]).append(ip.IPv4Interface(a['address']).network)
-    wan={r['interface'] for r in members if r.get('list','').casefold()=='wan' and enabled(r)}
-    wan|={r['interface'] for r in topo['R67_DHCPC'] if enabled(r)}
+            dev=resolve_ref(a['interface'],ifaces,ids)
+            need(dev is not None,'V7_ADDRESS_INTERFACE_UNRESOLVED')
+            allnets.setdefault(dev,[]).append(ip.IPv4Interface(a['address']).network)
+    wan=list_refs('wan')
+    for d in topo['R67_DHCPC']:
+        if not enabled(d):continue
+        dev=resolve_ref(d['interface'],ifaces,ids)
+        need(dev is not None,'V7_DHCP_INTERFACE_UNRESOLVED')
+        wan.add(dev)
     main_default=[r for r in rows['ROUTE'] if enabled(r) and r.get('active')=='true'
                   and r.get('routing-table')=='main' and r.get('dst-address')=='0.0.0.0/0']
     need(bool(main_default),'V7_MAIN_DEFAULT')
@@ -85,8 +150,10 @@ def scopes_v7(rows,topo,scope):
                 value=value.strip().split('@',1)[0]
                 if '%' in value:
                     value,dev=value.split('%',1)
-                    if dev in ifaces:hops.add(dev)
-                if value in ifaces:hops.add(value)
+                    resolved=resolve_ref(dev,ifaces,ids)
+                    if resolved is not None:hops.add(resolved)
+                resolved=resolve_ref(value,ifaces,ids)
+                if resolved is not None:hops.add(resolved)
                 else:
                     try:a=ip.IPv4Address(value)
                     except ValueError:continue
@@ -94,7 +161,12 @@ def scopes_v7(rows,topo,scope):
         # Unresolved/ambiguous egress is not a reason to broaden LAN matching.
         need(hops and WG not in hops,'V7_WAN_PROOF')
         wan|=hops
-    bridge={r['interface']:r['bridge'] for r in topo['R67_BRIDGE'] if enabled(r)}
+    bridge={}
+    for m in topo['R67_BRIDGE']:
+        if not enabled(m):continue
+        dev=resolve_ref(m['interface'],ifaces,ids);master=resolve_ref(m['bridge'],ifaces,ids)
+        need(dev is not None and master is not None and dev not in bridge,'V7_BRIDGE_REFERENCE_REVIEW')
+        bridge[dev]=master
     wan|={b for n,b in bridge.items() if n in wan}
     result=[];l2=[]
     for dev in interfaces:
@@ -109,10 +181,11 @@ def scopes_v7(rows,topo,scope):
             # Disabled, unnumbered interfaces cannot be current L3 ingress.
             # A future live reconciliation must re-evaluate before admission.
             continue
+        safe_selector(dev)
         need(dev not in bridge and enabled(r) and r.get('running')=='true'
              and r.get('type') in ('bridge','ether','vlan','bonding','wlan','wifi'),'V7_LAN_INTERFACE_REVIEW')
         nets=[ip.IPv4Interface(a['address']).network for a in rows['ADDR']
-              if a.get('interface')==dev and enabled(a) and a.get('dynamic')=='false'
+              if resolve_ref(a.get('interface',''),ifaces,ids)==dev and enabled(a) and a.get('dynamic')=='false'
               and ip.IPv4Interface(a['address']).network.prefixlen<32]
         ns=tuple(str(n) for n in ip.collapse_addresses(nets))
         need(ns and not any(ip.IPv4Network(n).overlaps(ip.IPv4Network('10.253.246.0/24')) for n in ns),'V7_LAN_SOURCE')

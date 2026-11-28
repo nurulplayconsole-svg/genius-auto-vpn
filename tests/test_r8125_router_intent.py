@@ -83,20 +83,21 @@ class RouterIntentTest(unittest.TestCase):
               'R8125_LIST':[dict(x,invalid='true' if x['interface']=='*A' else 'false') for x in rows['LIST']]}
         self.assertEqual(r.scopes_v7(rows,topo,{'list':'LAN'}),(('bridge-LAN','192.168.1.0/24'),))
         bad=deepcopy(topo);bad['R8125_LIST'][-2]['invalid']='false'
-        with self.assertRaisesRegex(ValueError,'V7_SCOPE_INTERFACE_NAME'):
+        with self.assertRaisesRegex(ValueError,'V7_LIST_REFERENCE_UNRESOLVED'):
             r.scopes_v7(rows,bad,{'list':'LAN'})
         bad=deepcopy(topo);bad['R67_DHCPC'].append({'interface':'ether2'})
         with self.assertRaisesRegex(ValueError,'V7_LAN_WAN_OVERLAP'):
             r.scopes_v7(rows,bad,{'list':'LAN'})
         bad=deepcopy(topo);bad['R67_BRIDGE'][0]['bridge']='unknown'
-        with self.assertRaisesRegex(ValueError,'V7_UNPROVEN_BRIDGE_MASTER'):
+        with self.assertRaisesRegex(ValueError,'V7_BRIDGE_REFERENCE_REVIEW'):
             r.scopes_v7(rows,bad,{'list':'LAN'})
         bad=deepcopy(topo);bad['R8125_LIST'].pop()
         with self.assertRaisesRegex(ValueError,'V7_LIST_DRIFT'):
             r.scopes_v7(rows,bad,{'list':'LAN'})
     def test_named_selector_api_only_and_extended_legacy_limit(self):
         self.assertTrue(r.name('LAN অফিস'))
-        for bad in ('!LAN','*1','LAN,other','LAN\nother',''):
+        self.assertTrue(r.name('LAN,other'))
+        for bad in ('!LAN','*1','LAN\nother',''):
             self.assertFalse(r.name(bad))
         devs=['LAN'+str(i) for i in range(12)]
         rows={'LIST':[{'list':'LAN','interface':i} for i in devs]+[{'list':'WAN','interface':'WAN'}],
@@ -108,6 +109,36 @@ class RouterIntentTest(unittest.TestCase):
         self.assertEqual(len(r.scopes_v7(rows,topo,{'list':'LAN'})),12)
         with self.assertRaisesRegex(ValueError,'V7_EXPLICIT_SCOPE_COUNT'):
             r.scopes_v7(rows,topo,{'interfaces':devs})
+    def test_full_interface_id_inventory_resolves_existing_and_orphan_members(self):
+        rows={'LIST':[{'list':'LAN','interface':'*B'},{'list':'LAN','interface':'*FF'},
+                      {'list':'WAN','interface':'*A'}],
+              'ADDR':[{'address':'192.168.1.1/24','interface':'*B','dynamic':'false'},
+                      {'address':'100.64.2.2/24','interface':'*A','dynamic':'true'}],
+              'ROUTE':[{'dst-address':'0.0.0.0/0','active':'true','routing-table':'main',
+                        'gateway':'100.64.2.1','immediate-gw':'100.64.2.1%*A'}]}
+        topo={'R67_IF':[{'name':'LAN,bridge','running':'true','type':'bridge'},
+                        {'name':'ether1','running':'true','type':'ether'}],
+              'R67_VRF':[{'name':'main','interfaces':'all'}],
+              'R67_BRIDGE':[],'R67_DHCPC':[{'interface':'*A'}]}
+        topo['R8125_IF_ID']=[dict(topo['R67_IF'][0],**{'.id':'*B'}),
+                             dict(topo['R67_IF'][1],**{'.id':'*A'})]
+        topo['R8125_LIST']=deepcopy(rows['LIST'])
+        info={}
+        self.assertEqual(r.scopes_v7(rows,topo,{'list':'LAN'},info),
+                         (('LAN,bridge','192.168.1.0/24'),))
+        self.assertEqual(info['resolved_id_members'],2)
+        self.assertEqual(info['orphan_id_members'],1)
+        self.assertEqual(info['literal_comma_members'],1)
+        bad=deepcopy(topo);bad['R8125_IF_ID'][0]['name']='other'
+        with self.assertRaisesRegex(ValueError,'V7_INTERFACE_SNAPSHOT_DRIFT'):
+            r.scopes_v7(rows,bad,{'list':'LAN'})
+        bad=deepcopy(rows);bad['LIST'].append({'list':'LAN','interface':'*A'})
+        badtopo=deepcopy(topo);badtopo['R8125_LIST']=bad['LIST']
+        with self.assertRaisesRegex(ValueError,'V7_LAN_WAN_OVERLAP'):
+            r.scopes_v7(bad,badtopo,{'list':'LAN'})
+        bad=deepcopy(rows);bad['ADDR'][0]['interface']='*FF'
+        with self.assertRaisesRegex(ValueError,'V7_ADDRESS_INTERFACE_UNRESOLVED'):
+            r.scopes_v7(bad,topo,{'list':'LAN'})
     def test_write_rejected(self):
         with self.assertRaisesRegex(ValueError,'READ_ONLY_API_WRITE_REFUSED'):
             s.forbid_write(['/ip/route/add'])

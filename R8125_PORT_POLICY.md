@@ -92,3 +92,18 @@ bridge master itself must be proven; any WAN, management-tunnel or ambiguous
 scope is still refused. UTF-8 interface names are accepted only as structured
 API values, never shell or RouterOS CLI script text. The v7-only recheck
 does not repeat the successful v6 RouterOS API or packet test.
+
+### R81.25D — resolve actual legacy interface references
+
+R81.25C still reported one V7_SCOPE_INTERFACE_NAME review. Read the complete
+RouterOS interface name and internal ID inventory, verify the list membership
+and interface inventories twice, and resolve an ID only when its exact
+current interface exists. An absent hexadecimal internal ID is excluded
+from *new* routed ingress, never removed from the existing router list.
+Unknown non-ID names, unresolved live IPv4 address/bridge/DHCP references,
+negation/ID-prefix selector names and actual control bytes still require
+review. Exact UTF-8 names (including literal commas and non-ASCII spaces)
+are structured single-value API attributes, not CLI script text; disabled
+resource readback remains mandatory before production. Aggregate counters
+report resolved IDs, orphans, inactive references and literal comma names.
+VPS/firewall/router production configuration remains untouched.
