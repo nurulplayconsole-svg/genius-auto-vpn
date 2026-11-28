@@ -126,6 +126,31 @@ def unchanged_service():
         fields=cmd('systemctl','show',name,'-p','ExecStart','-p','LoadState').stdout
         need('LoadState=loaded' in fields and path in fields,'UNIT_BINDING_DRIFT')
     need(active(V7) and active(FAST) and active(TIMER),'SOURCE_UNIT_NOT_ACTIVE')
+def marker_parent(create=False):
+    # Existing source releases did not create the clean-target R81 directory.
+    # Do not treat its absence as firewall or routing drift, and do not create
+    # it in preflight. A symlink or unsafe existing path is still refused.
+    try:s=MARK.parent.lstat()
+    except FileNotFoundError:
+        ancestor=MARK.parent.parent.lstat()
+        need(stat.S_ISDIR(ancestor.st_mode) and ancestor.st_uid==0 and not ancestor.st_mode&0o022,'MARKER_ANCESTOR')
+        if not create:return False
+        MARK.parent.mkdir(mode=0o700)
+        s=MARK.parent.lstat()
+    need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,'MARKER_PARENT')
+    return True
+def error_label(e):
+    if isinstance(e,Review):return str(e)
+    if isinstance(e,FileNotFoundError):
+        # Only a fixed project path may be emitted; no per-router identifiers,
+        # key material, credentials or arbitrary subprocess output.
+        fixed={str(Path('/')/p) for p in (*BASELINES,*NEW)}
+        fixed.update((str(MARK),str(MARK.parent),str(BASE),str(BASE/'state.json'),
+                      '/var/lib/genius-auto-vpn-r18/r53-stage/r49-stage.json',
+                      '/run/lock/genius-r8125i-deploy.lock',str(STATUS[7]),str(STATUS[6])))
+        name=str(e.filename)
+        return 'FileNotFoundError:'+name if name in fixed else 'FileNotFoundError:UNEXPECTED_PATH'
+    return type(e).__name__
 def baseline_preflight(files):
     need(os.geteuid()==0,'ROOT_REQUIRED')
     need(not os.path.lexists(BASE) and not os.path.lexists(MARK),'EXISTING_DEPLOYMENT_OR_MARKER')
@@ -135,7 +160,7 @@ def baseline_preflight(files):
     for rel in files:
         p=(Path('/')/rel).parent;s=p.lstat()
         need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,'SOURCE_PARENT_SCOPE')
-    s=MARK.parent.lstat();need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,'MARKER_PARENT')
+    emit('MARKER_DIRECTORY_PREFLIGHT','PRESENT' if marker_parent() else 'CREATE_AT_ACTIVATION')
     unchanged_service()
     need(getjson(Path('/var/lib/genius-auto-vpn-r18/r53-stage/r49-stage.json'),root=False)['state']=='CLEAN','R53_RECOVERY_REQUIRED')
     need(all(normal(v,d) for v,d in status().items()),'EXISTING_ROUTING_NOT_SYNCED')
@@ -260,6 +285,7 @@ def apply():
         unit('start',FAST);need(active(FAST),'FASTPATH_RESTART')
         emit('NEW_CODE_ORIGINAL_ROUTING')
         d['phase']='ACTIVATING';save(d)
+        marker_parent(create=True)
         atomic(MARK,b'R8125_PORT_POLICY_ENABLED\n',0o644);start=int(time.time())
         cmd('systemctl','start','--no-block',V6)
         ds=wait_state(start,port=True,timeout=1500)
@@ -268,7 +294,7 @@ def apply():
         except Exception:emit('ACTUAL_PORT_PACKET_COUNTERS','READBACK_UNAVAILABLE')
         print('RESULT=R81_25I_ALL_SIX_PORT_POLICIES_ACTIVE_READBACK_PASS',flush=True)
     except BaseException as e:
-        emit('APPLY_REVIEW',str(e) if isinstance(e,Review) else type(e).__name__)
+        emit('APPLY_REVIEW',error_label(e))
         try:
             if d['phase']=='BACKED_UP':
                 start=int(time.time());start_routing();wait_state(start);unit('start',FAST)
@@ -277,7 +303,7 @@ def apply():
             else:withdraw(d)
             print('RESULT=R81_25I_ACTIVATION_FAILED_ROLLED_BACK',flush=True)
         except BaseException as e2:
-            emit('ROLLBACK_REVIEW',str(e2) if isinstance(e2,Review) else type(e2).__name__)
+            emit('ROLLBACK_REVIEW',error_label(e2))
             print('RESULT=R81_25I_RECOVERY_REQUIRED_KEEP_JOURNAL_CAPABLE_CODE',flush=True)
         return 2
     return 0
@@ -298,5 +324,5 @@ if __name__=='__main__':
     signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
     try:raise SystemExit(main())
     except (Exception,KeyboardInterrupt) as e:
-        emit('REVIEW',str(e) if isinstance(e,Review) else type(e).__name__)
+        emit('REVIEW',error_label(e))
         print('RESULT=R81_25I_SOURCE_REVIEW');raise SystemExit(2)

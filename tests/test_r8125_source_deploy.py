@@ -1,4 +1,6 @@
-import ast,hashlib,importlib.util,time,unittest
+import ast,hashlib,importlib.util,time,unittest,stat
+from types import SimpleNamespace
+from unittest.mock import Mock
 from pathlib import Path
 from unittest.mock import patch
 import source_port_activate81 as s
@@ -25,6 +27,28 @@ class Source(unittest.TestCase):
         self.assertIn("phone_rule(z)",fast)
         self.assertIn("f._port.project(v,own)",fast)
         self.assertIn("EXPECTED.read_text().strip()",fast)
+    def test_missing_marker_directory_preflight_is_read_only(self):
+        parent=Mock()
+        parent.lstat.side_effect=FileNotFoundError()
+        parent.parent.lstat.return_value=SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=0)
+        with patch.object(s,'MARK',SimpleNamespace(parent=parent)):
+            self.assertFalse(s.marker_parent())
+            parent.mkdir.assert_not_called()
+    def test_marker_directory_created_only_for_activation(self):
+        parent=Mock()
+        parent.lstat.side_effect=[FileNotFoundError(),SimpleNamespace(st_mode=stat.S_IFDIR|0o700,st_uid=0)]
+        parent.parent.lstat.return_value=SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=0)
+        with patch.object(s,'MARK',SimpleNamespace(parent=parent)):
+            self.assertTrue(s.marker_parent(create=True))
+        parent.mkdir.assert_called_once_with(mode=0o700)
+    def test_unsafe_marker_directory_not_accepted(self):
+        parent=Mock()
+        parent.lstat.return_value=SimpleNamespace(st_mode=stat.S_IFLNK|0o777,st_uid=0)
+        with patch.object(s,'MARK',SimpleNamespace(parent=parent)):
+            with self.assertRaisesRegex(s.Review,'MARKER_PARENT'):s.marker_parent()
+    def test_diagnostic_known_path_only(self):
+        self.assertEqual(s.error_label(FileNotFoundError(2,'missing',str(s.MARK.parent))),'FileNotFoundError:'+str(s.MARK.parent))
+        self.assertEqual(s.error_label(FileNotFoundError(2,'missing','/private/secret')),'FileNotFoundError:UNEXPECTED_PATH')
     def test_status_never_accepts_partial_fleet(self):
         now=int(time.time());d=dict(updated=now,status='SYNCED',enrolled_managed=4,ready=4,synced=4,review=0,waiting=0,paused=0,retirement_requested=0)
         self.assertTrue(s.normal(7,d))
