@@ -308,7 +308,13 @@ def live_canary(conf):
     with tempfile.TemporaryDirectory(prefix="r81-sni-lab-",dir="/run") as d:
         w=Path(d);gid=pwd.getpwnam("www-data").pw_gid
         os.chown(w,0,gid);os.chmod(w,0o750)
-        (w/"private").mkdir(mode=0o750);os.chown(w/"private",0,gid)
+        # mkdir's mode is masked by the caller's umask. A root shell with
+        # umask 077 would create 0700 here, denying nginx's worker access.
+        private=w/"private"
+        private.mkdir(mode=0o750);os.chown(private,0,gid);os.chmod(private,0o750)
+        need(stat.S_IMODE(private.stat().st_mode)==0o750 and private.stat().st_gid==gid,
+             "CANARY_PRIVATE_DIRECTORY_MODE")
+        say("R81_17_CANARY_DIRECTORY_MODE=PASS")
         with socket.socket() as reserve:
             reserve.bind(("127.0.0.1",0));port=reserve.getsockname()[1]
         legacy=str(w/"legacy.sock")
@@ -346,23 +352,51 @@ def live_canary(conf):
                         outcomes.append(True)
                 except Exception:outcomes.append(False)
             t=threading.Thread(target=serve,daemon=True);t.start()
-            proc=subprocess.Popen([BIN,"-e","stderr","-p",d+"/","-c",str(configpath),"-g","daemon off;"],
-                                  stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            errors=w/"nginx-errors"
+            fd=os.open(errors,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            with os.fdopen(fd,"wb") as err:
+                proc=subprocess.Popen([BIN,"-e","stderr","-p",d+"/","-c",str(configpath),"-g","daemon off;"],
+                                      stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=err)
+            stage="STARTUP"
             try:
                 for _ in range(30):
                     need(proc.poll() is None,"CANARY_NGINX_EXIT")
                     if (w/"private/bgp.sock").exists():break
                     time.sleep(.1)
                 else:raise Review("CANARY_SOCKET_MISSING")
+                stage="BGP_TLS"
                 c,_,data,_=request(DOMAIN,port,"/",connect="127.0.0.1")
                 need(c==200 and data==b"R81_BGP 127.0.0.1","CANARY_BGP_REAL_IP")
+                say("R81_17_CANARY_BGP_TLS=PASS")
+                stage="LEGACY_TLS"
                 c,_,data,_=request(CDN,port,"/",connect="127.0.0.1")
                 need(c==200 and data==b"R81_LEGACY 127.0.0.1","CANARY_LEGACY_TLS")
                 t.join(2);need(outcomes==[True],"CANARY_LEGACY_PROXY")
+                say("R81_17_CANARY_LEGACY_TLS=PASS")
+                stage="CROSS_HOST"
                 try:request(CDN,port,"/",connect="127.0.0.1",sni=DOMAIN)
                 except (OSError,http.client.HTTPException):pass
                 else:raise Review("CANARY_CROSS_HOST_ACCEPTED")
                 say("R81_17_LIVE_ISOLATED_SNI_PROXY_AND_REAL_IP=PASS")
+            except (Review,OSError,ValueError,http.client.HTTPException):
+                # Only classify known diagnostics, never print raw nginx logs
+                # which might include configuration contents or other secrets.
+                say("R81_17_CANARY_FAILED_STAGE="+stage)
+                log=errors.read_bytes()[:65536].lower()
+                codes=[label for pattern,label in (
+                    (b"permission denied","PERMISSION_DENIED"),
+                    (b"no such file or directory","SOCKET_MISSING"),
+                    (b"connection refused","CONNECTION_REFUSED"),
+                    (b"broken header","PROXY_HEADER"),
+                    (b"ssl_do_handshake() failed","TLS_HANDSHAKE"),
+                    (b"upstream timed out","UPSTREAM_TIMEOUT"),
+                    (b"no resolver defined","UPSTREAM_RESOLVER"),
+                    (b"no live upstreams","NO_LIVE_UPSTREAM"),
+                    (b"address already in use","LISTENER_CONFLICT"),
+                    (b"connect() failed","CONNECT_FAILED"),
+                ) if pattern in log]
+                say("R81_17_CANARY_NGINX_ERRORS="+json.dumps(codes))
+                raise
             finally:
                 proc.terminate()
                 try:proc.wait(timeout=8)
