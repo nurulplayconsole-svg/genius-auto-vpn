@@ -252,3 +252,23 @@ not needed for independent GitHub escrow recovery on a new host. No router
 API, production configuration, service, backup publisher, feed, or DNS
 change is performed. This is additional archive evidence, not target live
 qualification. The R81.18 target installer pin is unchanged.
+
+## R81.20: actual archive materialization rehearsal, no activation
+
+`restore_rehearsal.py --source-check --private-key <existing-private-path>
+--expected-v7 4 --expected-v6 2` loads the fresh encrypted remote snapshot
+using the existing source authorization and runs the exact target
+`restore_materialize.materialize` function against synthetic empty seed
+files in an isolated root-only temporary tree under /run. It requires
+root-owned tmpfs and no active swap before decrypting; it disables process
+core dumps. No decrypted archive is uploaded or intentionally written to
+persistent disk. Normal completion and handled failures clean the private
+tree; abrupt SIGKILL or power loss is not a normal cleanup guarantee.
+The materializer verifies file bytes, ownership and mode, preserves the
+synthetic new-admin database and excludes the old admin database. Actual
+restored bytes are then independently re-read and checked for fleet
+continuity. The temporary tree is removed before PASS is printed. No
+live router, source configuration, service, feed, DNS or backup publisher
+is modified or activated. No actual target software installation, account
+creation, panel authentication, tunnel, or firewall is tested. The R81.18
+installer pin is unchanged; new VPS live qualification remains mandatory.
