@@ -143,8 +143,15 @@ def admins_page(store,s,error=''):
         b+='</details>'
     return layout('Administrators',b+'</section>',s)
 
-def handler(store,host,proxy_token):
-    origin='https://'+host
+def handler(store,host,proxy_token,direct_host=None):
+    # Accept only the configured domain and independently verified target IP.
+    # The request's own exact host determines the allowed POST origin.
+    hosts={host}
+    if direct_host is not None:
+        address=ipaddress.IPv4Address(direct_host.removesuffix(':18644'))
+        if not address.is_global or address.is_multicast or direct_host!=str(address)+':18644':
+            raise ValueError('INVALID_DIRECT_PANEL_HOST')
+        hosts.add(direct_host)
     # Single serialized worker, bounded authentication rate for all clients.
     attempts=[]; privileged_attempts=[]; nonce_key=secrets.token_bytes(32)
     def nonce():
@@ -162,7 +169,9 @@ def handler(store,host,proxy_token):
             if location:self.send_header('Location',location)
             self.end_headers();self.wfile.write(body)
         def allowed(self):
-            if self.headers.get('Host')!=host or not hmac.compare_digest(self.headers.get('X-Genius-Proxy','').encode(),proxy_token.encode()):self.send(403);return False
+            requested=self.headers.get_all('Host',[])
+            credentials=self.headers.get_all('X-Genius-Proxy',[])
+            if len(requested)!=1 or requested[0] not in hosts or len(credentials)!=1 or not hmac.compare_digest(credentials[0].encode(),proxy_token.encode()):self.send(403);return False
             return True
         def cookie(self,key):
             from http.cookies import SimpleCookie,CookieError
@@ -198,7 +207,7 @@ def handler(store,host,proxy_token):
             return self.send(404)
         def do_POST(self):
             if not self.allowed():return
-            if self.headers.get('Origin')!=origin:return self.send(403)
+            if self.headers.get_all('Origin',[])!=['https://'+self.headers['Host']]:return self.send(403)
             if self.headers.get_content_type()!='application/x-www-form-urlencoded' or self.headers.get('Transfer-Encoding'):return self.send(415)
             try:
                 n=int(self.headers.get('Content-Length','0'));assert 0<n<=4096
@@ -311,7 +320,7 @@ def handler(store,host,proxy_token):
     return H
 
 def main():
-    os.umask(0o077);p=argparse.ArgumentParser();p.add_argument('mode',choices=['init','serve']);p.add_argument('--db',required=True);p.add_argument('--host');p.add_argument('--proxy-file');a=p.parse_args();store=Store(a.db)
+    os.umask(0o077);p=argparse.ArgumentParser();p.add_argument('mode',choices=['init','serve']);p.add_argument('--db',required=True);p.add_argument('--host');p.add_argument('--direct-host');p.add_argument('--proxy-file');a=p.parse_args();store=Store(a.db)
     if a.mode=='init':
         print('Owner username: __R81_OWNER__. Minimum 6 characters; 12+ recommended.')
         one=getpass.getpass('New owner password: ');two=getpass.getpass('Repeat password: ')
@@ -320,5 +329,5 @@ def main():
     if not a.host or not a.proxy_file:raise SystemExit('Host and proxy credential required')
     token=Path(a.proxy_file).read_text().strip()
     if not re.fullmatch(r'[a-f0-9]{64}',token):raise SystemExit('Invalid proxy credential')
-    with HTTPServer(('127.0.0.1',PORT),handler(store,a.host,token)) as server:server.serve_forever()
+    with HTTPServer(('127.0.0.1',PORT),handler(store,a.host,token,a.direct_host)) as server:server.serve_forever()
 if __name__=='__main__':main()

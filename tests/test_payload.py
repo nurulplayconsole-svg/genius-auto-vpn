@@ -29,6 +29,7 @@ class Payload(unittest.TestCase):
             self.assertIn("ENDPOINT='bgp.geniusapps.store'",(out/'opt/genius-auto-vpn-r5-admin/enrollment.py').read_text())
             self.assertIn("PUBLIC='8.8.4.4'; BIND='10.2.1.3'",(out/'opt/genius-l2tp-r70/fleet.py').read_text())
             self.assertIn("OWNER='test_admin'",(out/'opt/genius-auto-vpn-r5-admin/admin_panel.py').read_text())
+            self.assertIn("--direct-host 8.8.4.4:18644",(out/'etc/systemd/system/genius-auto-vpn-r5-backend.service').read_text())
     def test_tamper_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)/'payload';shutil.copytree(HERE/'payload',root)
@@ -50,6 +51,7 @@ class Payload(unittest.TestCase):
         self.assertIn('policy drop;',s)
         self.assertIn('8728, 8729, 18645',s)
         self.assertIn('1701, 51826',s)
+        self.assertIn('tcp dport { 80, 443, 18644 }',s)
         self.assertNotIn('genius-op0',s)
         with self.assertRaises(f.Review):f.perimeter_text('a"; flush')
     def test_startup_contract(self):

@@ -232,7 +232,7 @@ def perimeter_text(wan,management_only=False):
  chain input {{
   type filter hook input priority filter + 10; policy accept;
   iifname != "lo" tcp dport {{ 8728, 8729, 18645 }} drop
-  iifname "{wan}" tcp dport {{ 80, 443 }} accept
+  iifname "{wan}" tcp dport {{ 80, 443, 18644 }} accept
   iifname "{wan}" udp dport {{ 1701, 51826 }} accept
  }}
  chain forward {{
@@ -378,6 +378,13 @@ def configure_tls(token,p):
     cert=Path(cert_path)/"fullchain.pem"
     cmd("openssl","x509","-in",str(cert),"-noout","-checkhost",h.DOMAIN)
     cmd("openssl","x509","-in",str(cert),"-noout","-checkend","604800")
+    # The domain keeps its public CA certificate. The IP endpoint has its
+    # own private key and exact IP SAN; never silently skip verification.
+    direct_cert,direct_key,fp=panel.direct_certificate(p["public_ipv4"])
+    new(WEB/"direct-ip.key",direct_key)
+    new(WEB/"direct-ip.pem",direct_cert)
+    del direct_key
+    tls_options["direct_ip"]=p["public_ipv4"]
     def install_nginx(text):
         replace_owned(WEB/"nginx.conf",text)
         cmd("/usr/sbin/nginx","-e","stderr","-p",str(WEB)+"/","-t","-c",str(WEB/"nginx.conf"))
@@ -394,6 +401,18 @@ def configure_tls(token,p):
         finally:install_nginx(panel.nginx_text(token,True,**tls_options))
         say("R81_COEXIST_PUBLIC_SNI_HAIRPIN=PASS")
     else:install_nginx(panel.nginx_text(token,True,**tls_options))
+    direct_url=f"https://{p['public_ipv4']}:18644/login"
+    # In coexistence, exercise public hairpin ingress, not just the local
+    # listener. On a standalone NAT VPS verify the target's actual listener
+    # using the public IP as TLS identity (provider ingress still separate).
+    connect=[] if isolated else ["--connect-to",f"{p['public_ipv4']}:18644:{p['local_ipv4']}:18644"]
+    out=cmd("curl","--noproxy","*","--fail","--silent","--show-error","--max-time","15",
+            "--proto","=https","--cacert",str(WEB/"direct-ip.pem"),*connect,direct_url)
+    require(b"password" in out.lower(),"DIRECT_IP_PINNED_LOGIN_UNVERIFIED")
+    say("R81_DIRECT_IP_TLS="+("PUBLIC_HAIRPIN_PASS" if isolated else "LOCAL_LISTENER_PASS"))
+    say("R81_DIRECT_IP_CERTIFICATE=SELF_SIGNED_VERIFY_FINGERPRINT_BEFORE_LOGIN")
+    say("R81_DIRECT_IP_CERT_SHA256="+fp)
+    say("R81_DIRECT_IP_URL="+direct_url)
     hooks=(co.CERTROOT if isolated else Path("/etc/letsencrypt"))/"renewal-hooks/deploy"
     hooks.mkdir(mode=0o755,parents=True,exist_ok=True)
     new(hooks/"genius-r81-nginx",panel.renewal_hook(cert_path=cert_path),0o755)

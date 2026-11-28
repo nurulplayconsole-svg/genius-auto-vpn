@@ -38,6 +38,7 @@ def ingress_nft(d):
  chain vpn_in {{
   type nat hook prerouting priority dstnat + 5; policy accept;
   iifname "{w}" ip daddr {local} udp dport {{ 1701, 51826 }} dnat to {t}
+  iifname "{w}" ip daddr {local} tcp dport 18644 dnat to {t}
  }}
  chain vpn_out {{
   type nat hook postrouting priority srcnat + 5; policy accept;
@@ -65,7 +66,8 @@ def plan(d):
             "nft_candidate":ingress_nft(d),"http_acme_location":acme_location(d),
             "tls_sni_map_entry":tls_map_entry(d),
             "tls_contract":"SNI raw TLS; send PROXY v1/v2 to BGP only from dedicated gateway; preserve every other domain/default",
-            "filter_contract":"existing firewall owner must permit exact UDP forward + return and namespace egress; no generic changes",
+            "filter_contract":"existing firewall owner must permit exact UDP 1701/51826 and TCP 18644 forward + return and namespace egress; no generic changes",
+            "direct_ip_contract":"raw TCP 18644 DNAT only, no PROXY protocol; public IP hairpin must work for certificate-pinned login check",
             "persistent_namespace":"genius-r81-netns.service; provision/review on actual target; do not run source",
             "host_forwarding":"must already be enabled by host owner; installer never changes it",
             "production_ready":False}

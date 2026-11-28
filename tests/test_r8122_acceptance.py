@@ -13,10 +13,12 @@ import panel_config as panel
 class SharedIngress(unittest.TestCase):
     def setUp(self):
         self.d=i.endpoint("ens4","10.148.0.3","10.253.248.0/30")
-    def test_only_exact_wireguard_l2tp_ports_and_namespace_egress(self):
+    def test_only_exact_wireguard_l2tp_direct_ip_ports_and_namespace_egress(self):
         x=i.ingress_nft(self.d)
         self.assertIn('iifname "ens4" ip daddr 10.148.0.3 udp dport { 1701, 51826 } dnat to 10.253.248.2',x)
         self.assertIn('iifname "r81host" oifname "ens4" ip saddr 10.253.248.2/32 masquerade',x)
+        self.assertIn('iifname "ens4" ip daddr 10.148.0.3 tcp dport 18644 dnat to 10.253.248.2',x)
+        self.assertNotIn("18645",x)
         self.assertNotIn("flush",x)
         self.assertNotIn("hook forward",x)
         self.assertNotIn("51824",x)

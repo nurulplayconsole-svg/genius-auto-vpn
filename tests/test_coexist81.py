@@ -34,7 +34,7 @@ class Coexist(unittest.TestCase):
             links=links or [{"ifname":"lo"},{"ifname":"r81wan","linkinfo":{"info_kind":"veth"}}]
             s.enter_context(patch.object(co,"run",side_effect=["active\n","enabled\n",pids,json.dumps(links)]))
             e=s.enter_context(patch.object(co.os,"execvp"))
-            if audit["existing_routing_installation"] or not namespace or audit["missing_tools"] or "udp/1701" in audit["host_routing_port_collisions"] or pids:
+            if audit["existing_routing_installation"] or not namespace or audit["missing_tools"] or set(audit["host_routing_port_collisions"]) & {"udp/1701","udp/51826","tcp/18644"} or pids:
                 with self.assertRaises(co.Review):co.main()
                 e.assert_not_called()
             else:
@@ -49,6 +49,7 @@ class Coexist(unittest.TestCase):
         self.scenario(AUDIT,namespace=False)
     def test_existing_vpn_port_conflict_refused(self):
         self.scenario({**AUDIT,"host_routing_port_collisions":["udp/1701"]})
+        self.scenario({**AUDIT,"host_routing_port_collisions":["tcp/18644"]})
     def test_missing_deps_no_package_install(self):
         self.scenario({**AUDIT,"missing_tools":["nft"]})
     def test_namespace_not_reused(self):
@@ -105,12 +106,19 @@ class Coexist(unittest.TestCase):
             start=s.enter_context(patch.object(f,"start"))
             s.enter_context(patch.object(co,"verify_service_scope"))
             s.enter_context(patch.object(f.secrets,"token_hex",return_value=nonce))
-            cmd=s.enter_context(patch.object(f,"cmd",side_effect=lambda *args,**kw:nonce.encode() if args[0]=="curl" else b""))
+            cmd=s.enter_context(patch.object(f,"cmd",side_effect=lambda *args,**kw:(b"password" if ":18644/login" in args[-1] else nonce.encode()) if args[0]=="curl" else b""))
             f.configure_tls("b"*64,p)
             self.assertIn("/r81-coexist-probe-"+nonce,repl.call_args_list[0].args[1])
             self.assertIn("listen 443 ssl proxy_protocol default_server",repl.call_args_list[0].args[1])
             self.assertIn("set_real_ip_from 10.123.0.1; real_ip_header proxy_protocol;",repl.call_args_list[0].args[1])
             self.assertNotIn(nonce,repl.call_args_list[-1].args[1])
+            self.assertIn("listen 18644 ssl default_server",repl.call_args_list[-1].args[1])
+            direct=next(c.args for c in cmd.call_args_list if c.args[0]=="curl" and ":18644/login" in c.args[-1])
+            self.assertIn("--cacert",direct)
+            self.assertNotIn("--insecure",direct)
+            self.assertNotIn("-k",direct)
+            self.assertNotIn("--connect-to",direct)
+            self.assertEqual(direct[-1],"https://8.8.4.4:18644/login")
             self.assertTrue(all("/etc/letsencrypt/renewal-hooks" not in str(c.args[0]) for c in create.call_args_list))
             self.assertNotIn("certbot.timer",[c.args[-1] for c in cmd.call_args_list])
             self.assertIn(co.CERT_TIMER,[c.args[0] for c in start.call_args_list])

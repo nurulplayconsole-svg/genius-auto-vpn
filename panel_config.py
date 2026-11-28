@@ -14,6 +14,9 @@ from host_preflight import DOMAIN
 BACKEND_PORT = 18645
 WEBROOT = "/var/lib/genius-r81-acme"
 CERT = "/etc/letsencrypt/live/" + DOMAIN
+DIRECT_PORT = 18644
+DIRECT_CERT = "/etc/genius-auto-vpn-r5-admin/direct-ip.pem"
+DIRECT_KEY = "/etc/genius-auto-vpn-r5-admin/direct-ip.key"
 UNIT = "genius-auto-vpn-r5-https.service"
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}\Z")
 
@@ -53,7 +56,42 @@ def new_proxy_token():
     return secrets.token_hex(32)
 
 
-def nginx_text(token=None, tls=False, *, cert_path=CERT, probe_token=None, proxy_gateway=None):
+def direct_ip_address(value):
+    ip=ipaddress.IPv4Address(value)
+    if not ip.is_global or ip.is_multicast or ip.is_reserved:
+        raise ValueError("INVALID_DIRECT_PANEL_IP")
+    return ip
+
+
+def direct_certificate(value):
+    """Fresh target-specific self-signed IP leaf; never replace the domain CA."""
+    from datetime import datetime, timedelta, timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
+    ip=direct_ip_address(value)
+    key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+    subject=x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,str(ip))])
+    now=datetime.now(timezone.utc)
+    cert=(x509.CertificateBuilder().subject_name(subject).issuer_name(subject)
+          .public_key(key.public_key()).serial_number(x509.random_serial_number())
+          .not_valid_before(now-timedelta(minutes=5)).not_valid_after(now+timedelta(days=365))
+          .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip)]),critical=False)
+          .add_extension(x509.BasicConstraints(ca=False,path_length=None),critical=True)
+          .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),critical=False)
+          .sign(key,hashes.SHA256()))
+    return (cert.public_bytes(serialization.Encoding.PEM),
+            key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,
+                              serialization.NoEncryption()),
+            cert.fingerprint(hashes.SHA256()).hex())
+
+
+def nginx_text(token=None, tls=False, *, cert_path=CERT, probe_token=None, proxy_gateway=None,
+               direct_ip=None):
+    if direct_ip is not None:
+        if not tls:raise ValueError("DIRECT_IP_REQUIRES_TLS")
+        direct_ip=str(direct_ip_address(direct_ip))
     if proxy_gateway is not None:
         gateway=ipaddress.IPv4Address(proxy_gateway)
         if not tls or gateway.is_global or gateway.is_loopback or gateway.is_link_local or gateway.is_multicast or gateway.is_unspecified:
@@ -121,6 +159,29 @@ http {
     }
   }
 """
+    if direct_ip is not None:
+        # Unlike the shared SNI/443 frontend this is raw TCP; the original
+        # peer address survives direct DNAT, and no PROXY header is accepted.
+        result += """  server {
+    listen 18644 ssl default_server;
+    server_name DIRECT_IP_VALUE;
+    if ($http_host != DIRECT_IP_VALUE:18644) { return 444; }
+    ssl_certificate DIRECT_CERT_VALUE;
+    ssl_certificate_key DIRECT_KEY_VALUE;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+    limit_conn perip 5;
+    limit_req zone=rate burst=15 nodelay;
+    location / {
+      proxy_pass http://127.0.0.1:18645;
+      proxy_set_header Host DIRECT_IP_VALUE:18644;
+      proxy_set_header X-Genius-Proxy TOKEN_VALUE;
+      proxy_set_header X-Forwarded-For "";
+      proxy_connect_timeout 3s;
+      proxy_read_timeout 20s;
+    }
+  }
+""".replace("DIRECT_IP_VALUE",direct_ip).replace("DIRECT_CERT_VALUE",DIRECT_CERT).replace("DIRECT_KEY_VALUE",DIRECT_KEY)
     probe='location = /r81-coexist-probe-'+probe_token+' { default_type text/plain; return 200 "'+probe_token+'"; }' if probe_token else ""
     result=result.replace("PROXY_VALUE ", "proxy_protocol " if proxy_gateway else "").replace(
         "REALIP_VALUE",f"set_real_ip_from {gateway}; real_ip_header proxy_protocol;" if proxy_gateway else "")

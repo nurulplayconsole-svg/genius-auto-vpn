@@ -26,6 +26,8 @@ class HostPreflightTest(unittest.TestCase):
         self.assertEqual(result["v7"]["pool"], "10.253.246.0/24")
         self.assertEqual(result["v6"]["pool"], "10.253.247.0/24")
         self.assertFalse(result["production_ready"])
+        self.assertEqual(result["direct_panel_url"],"https://8.8.4.4:18644/login")
+        self.assertIn(18644,result["required_ingress"]["tcp"])
 
     def test_matching_independent_observation(self):
         self.assertEqual(self.run_data(observed_public="8.8.4.4")["endpoint_status"],
@@ -57,7 +59,7 @@ class HostPreflightTest(unittest.TestCase):
             self.run_data(defaults=self.data["defaults"] * 2)
 
     def test_occupied_port(self):
-        for proto, port in (("tcp", 443), ("tcp", 80), ("tcp", 18645), ("udp", 1701), ("udp", 51826)):
+        for proto, port in (("tcp", 443), ("tcp", 80), ("tcp", 18644), ("tcp", 18645), ("udp", 1701), ("udp", 51826)):
             with self.subTest(port=port), self.assertRaisesRegex(PreflightError, "PORT_IN_USE"):
                 self.run_data(listeners=[(proto, port)])
 

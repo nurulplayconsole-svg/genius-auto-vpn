@@ -18,7 +18,7 @@ import sys
 DOMAIN = "bgp.geniusapps.store"
 POOLS = (ipaddress.IPv4Network("10.253.246.0/24"),
          ipaddress.IPv4Network("10.253.247.0/24"))
-REQUIRED_PORTS = {"tcp": {80, 443, 18645}, "udp": {1701, 51826}}
+REQUIRED_PORTS = {"tcp": {80, 443, 18644, 18645}, "udp": {1701, 51826}}
 SUPPORTED_OS = {"24.04"}
 BLOCKING_PATHS = (
     "/opt/genius-auto-vpn-r8", "/opt/genius-auto-vpn-r5-admin",
@@ -124,12 +124,13 @@ def host_settings(defaults, addresses, dns_answers, routes, listeners,
         "wan_gateway": route.get("gateway"),
         "local_ipv4": str(local), "endpoint_status": endpoint_status,
         "panel_url": "https://" + DOMAIN,
+        "direct_panel_url": f"https://{public}:18644/login",
         "v7": {"pool": str(POOLS[0]), "gateway": "10.253.246.1", "udp": 51826},
         "v6": {"pool": str(POOLS[1]), "gateway": "10.253.247.1", "udp": 1701},
         "router_api_tcp": 8728,
-        "required_ingress": {"tcp": [80, 443], "udp": [1701, 51826]},
+        "required_ingress": {"tcp": [80, 443, 18644], "udp": [1701, 51826]},
         "required_external_checks": [
-            "provider_firewall_permissions", "public_tcp_80_443_reachability",
+            "provider_firewall_permissions", "public_tcp_80_443_18644_reachability",
             "public_udp_1701_51826_reachability", "certificate_issue",
             "all_three_feed_sources", "isolated_fastpath_qualification",
         ],

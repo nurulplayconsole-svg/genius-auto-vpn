@@ -9,6 +9,7 @@ This candidate packages the current R80 router management and selected-destinati
 | Component | Setting |
 |---|---|
 | Admin panel | https://bgp.geniusapps.store (TCP 443) |
+| Direct IP admin panel (R81.23+) | https://PUBLIC_IPV4:18644/login (TCP 18644; separate self-signed IP certificate) |
 | ACME/redirect | TCP 80 |
 | WireGuard v7 | UDP 51826; 10.253.246.0/24 |
 | Plain L2TP v6 | UDP 1701; 10.253.247.0/24 |
@@ -187,7 +188,7 @@ FastTrack throughput and backup publication have not been proven on a real
 new VPS. The Collector DNS name alone does not establish that its producer
 will survive deletion of the old Google project; check the independent
 producer. Provider-level security groups/firewalls are outside the host:
-open the documented TCP 80/443 and UDP 1701/51826 ingress on the target
+open the documented TCP 80/443/18644 and UDP 1701/51826 ingress on the target
 provider before use if required. The installer does not possess arbitrary
 cloud account credentials. Retain the previous verified backup and
 source until end-to-end migration is qualified.
@@ -301,7 +302,7 @@ before `--coexist-apply`. The installer does not do these host changes:
   containing only 1–3 reachable IPv4 nameservers; the directory contains
   only that file. The host's systemd-resolved loopback stub is not reused.
 - Independently verified single public IPv4; shared-host forward ingress for
-  UDP 1701 and 51826 to this namespace (must not conflict with other local
+  UDP 1701 and 51826 and raw TCP 18644 to this namespace (must not conflict with other local
   listeners), egress/NAT and return traffic. Do not flush or replace existing
   firewall chains. Provider ingress and egress must be verified independently.
 - Existing shared public HTTP frontend routes only
@@ -435,3 +436,45 @@ installer on the active source or mark any target production-ready
 based on this laboratory result. Do not enable concurrent duplicate
 router identities. Coexistence FastTrack remains disabled until the
 actual target is qualified.
+
+### R81.23 — direct IP panel compatibility (target candidate only)
+
+The old source retains both `https://34.2.142.71:18644/login` and
+`https://bgp.geniusapps.store`. On a future target, the same domain
+and ports are preserved, using the independently verified target public
+IPv4 for `https://PUBLIC_IPV4:18644/login`. The backend remains loopback
+TCP 18645. No credentials are restored from the old admin database.
+
+The target installer creates a fresh target-specific self-signed IP TLS
+certificate with exact IP SAN, separate private key, 365-day validity and
+SHA-256 fingerprint. The domain retains its trusted CA certificate and
+automatic renewal. **The direct-IP certificate is not publicly trusted.**
+Verify the fingerprint from the trusted SSH installation output before
+trusting it or entering any credentials; prefer the normally trusted domain.
+Direct-IP certificate replacement after expiry or IP change requires a
+reviewed renewal and updated fingerprint; no silent trust bypass or
+automatic replacement with an unverified certificate.
+
+Both listeners share the same backend and aggregate login rate limit.
+The configured domain and exact public-IP host are the only allowed
+Host values, and POSTs require their own matching Origin. The proxy
+credential and host-only secure cookies remain mandatory. The isolated
+public TCP 18644 path uses raw DNAT, not the domain's PROXY-protocol
+listener. The host planner refuses a conflicting TCP 18644 listener.
+The rendered shared ingress NAT candidate only adds that exact port;
+the existing host firewall/provider owner must independently allow the
+path and hairpin and provision the dedicated namespace as before.
+No host rules are applied by the rendering helper.
+
+The existing apply command performs its own preflight, authenticated
+restore, new admin setup, HTTPS (including a certificate-pinned direct
+IP login readback) and installs the automatic routing activation timer.
+Use `--coexist-apply` once on an independently provisioned shared target;
+no separate `--coexist-plan` command is required, but owner approval,
+provider ingress, DNS cutover and source fencing are still mandatory.
+Failure stops the candidate; do not bypass safeguards. The standalone
+target checks the local listener; shared target requires public hairpin
+readback. Actual public access, target fleet and target kernel are not
+accepted until tested on the real target. Coexistence FastTrack remains
+disabled pending target qualification. This release does not modify the
+old source or any other project.

@@ -38,7 +38,7 @@ ROUTING_PATHS = ("/opt/genius-auto-vpn-r8", "/opt/genius-auto-vpn-r5-admin",
                  "/opt/genius-l2tp-r70", "/opt/genius-r81-recovery",
                  "/etc/genius-r81", "/opt/genius-r81-isolation", "/var/lib/genius-auto-vpn-r18",
                  "/var/lib/genius-l2tp-r70", "/opt/genius-r81-github-backup")
-PORTS = {"tcp": {80, 443, 18645}, "udp": {1701, 51826}}
+PORTS = {"tcp": {80, 443, 18644, 18645}, "udp": {1701, 51826}}
 
 class Review(RuntimeError):
     pass
@@ -166,8 +166,8 @@ def main():
     require(not audit["existing_routing_installation"], "EXISTING_ROUTING_INSTALLATION_REFUSED")
     require(NETNS.exists(), "COEXIST_NAMESPACE_PROVISIONING_REQUIRED")
     require(not audit["missing_tools"], "COEXIST_DEPENDENCIES_REQUIRED")
-    require(not set(audit["host_routing_port_collisions"]) & {"udp/1701","udp/51826"},
-            "COEXIST_HOST_VPN_PORT_CONFLICT")
+    require(not set(audit["host_routing_port_collisions"]) & {"udp/1701","udp/51826","tcp/18644"},
+            "COEXIST_HOST_INGRESS_PORT_CONFLICT")
     import cryptography
     check_namespace(inside=False)
     require(run("systemctl","is-active",NETNS_UNIT).strip() == "active"
@@ -181,7 +181,7 @@ def main():
     public = host_public()
     if a.coexist_apply:
         require(sys.stdin.isatty() and sys.stderr.isatty(), "ROOT_INTERACTIVE_REQUIRED")
-        require(input("Dedicated namespace persists on reboot; owner-approved HTTP/ACME, SNI+PROXY v1/v2 TLS and UDP 1701/51826 ingress and egress already provisioned? Type ISOLATED TEST: ") == "ISOLATED TEST",
+        require(input("Dedicated namespace persists on reboot; owner-approved HTTP/ACME, SNI+PROXY v1/v2 TLS and UDP 1701/51826 and raw TCP 18644 ingress and egress already provisioned? Type ISOLATED TEST: ") == "ISOLATED TEST",
                 "COEXIST_INGRESS_NOT_CONFIRMED")
     args = ["ip", "netns", "exec", NAME, "/usr/bin/python3", "-B",
             str(Path(__file__).with_name("target_install.py")),
