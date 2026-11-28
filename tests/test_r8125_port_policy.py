@@ -65,6 +65,29 @@ class SourcePreflightTest(unittest.TestCase):
         self.assertEqual(s.v6_summary(v6,2)['scoped_lan_entries'],1)
         with self.assertRaisesRegex(ValueError,'V6_JOURNAL_NOT_CLEAN'):
             s.v6_summary(v6,3)
+    def test_pre_r67_legacy_scope_matches_production_fallback(self):
+        import source_port_preflight81 as s
+        bid='a'*64
+        owned=[{'kind':'MANGLE','fields':{'in-interface-list':'LAN',
+                'chain':'prerouting','action':action,'protocol':proto}}
+               for action in ('mark-connection','mark-routing')
+               for proto in ('tcp','udp')]
+        j=dict(binding=bid,ip='10.253.246.2',state='OWNED',pending=None,
+               peer={'allowed-address':'10.253.246.1/32,8.8.8.8/32'},
+               objects=owned+[{'kind':'ROUTE'}],fasttrack=None)
+        result=s.v7_summary(j,bid,j['ip'])
+        self.assertEqual(result['scope'],'lan-list')
+        self.assertTrue(result['legacy_scope_inferred_from_owned_rules'])
+        for scope in (None,{}, {'list':'WAN'}):
+            with self.assertRaisesRegex(ValueError,'V7_LAN_SCOPE'):
+                s.v7_summary(dict(j,lan_scope=scope),bid,j['ip'])
+        with self.assertRaisesRegex(ValueError,'V7_LEGACY_SCOPE_OWNERSHIP'):
+            s.v7_summary(dict(j,objects=j['objects'][1:]),bid,j['ip'])
+        owned[0]['fields']['in-interface-list']='WAN'
+        with self.assertRaisesRegex(ValueError,'V7_LEGACY_SCOPE_OWNERSHIP'):
+            s.v7_summary(j,bid,j['ip'])
+        explicit=dict(j,lan_scope={'interfaces':['bridge'],'sources':{'bridge':['192.168.1.0/24']}})
+        self.assertFalse(s.v7_summary(explicit,bid,j['ip'])['legacy_scope_inferred_from_owned_rules'])
     def test_host_prefix_only_fence_detection(self):
         import source_port_preflight81 as s
         def rule(comment,chain,sets,drop=False):

@@ -43,18 +43,31 @@ def v7_summary(j, bid, ip):
     require(j.get('binding') == bid and j.get('ip') == ip
             and j.get('state') == 'OWNED' and 'pending' in j and j['pending'] is None,
             'V7_JOURNAL_NOT_CLEAN')
-    scope = j.get('lan_scope')
+    # The deployed Router.scope() explicitly defaults pre-R67 journals
+    # without a lan_scope key to {'list':'LAN'}. Accept that legacy shape
+    # only when the journal's existing owned mangle selectors prove it.
+    # Explicit null or malformed scope is still a review, not a fallback.
+    objects = j.get('objects')
+    require(isinstance(objects,list) and
+            any(x.get('kind') == 'MANGLE' for x in objects) and
+            any(x.get('kind') == 'ROUTE' for x in objects), 'V7_OWNERSHIP')
+    legacy_implicit = 'lan_scope' not in j
+    scope = j.get('lan_scope', {'list':'LAN'})
+    if legacy_implicit:
+        mangle=[x.get('fields',{}) for x in objects if x.get('kind')=='MANGLE']
+        require(all(f.get('in-interface-list')=='LAN' and not f.get('in-interface')
+                    and f.get('chain')=='prerouting' for f in mangle)
+                and {(f.get('action'),f.get('protocol')) for f in mangle}==
+                    {(a,p) for a in ('mark-connection','mark-routing') for p in ('tcp','udp')},
+                'V7_LEGACY_SCOPE_OWNERSHIP')
     require(isinstance(scope,dict) and
             (scope == {'list':'LAN'} or isinstance(scope.get('interfaces'),list)
              and 1 <= len(scope['interfaces']) <= 8), 'V7_LAN_SCOPE')
     peer = j.get('peer', {})
     allowed = peer.get('allowed-address','').split(',')
     require('0.0.0.0/0' not in allowed and '10.253.246.1/32' in allowed, 'V7_PEER_REVIEW')
-    objects = j.get('objects')
-    require(isinstance(objects,list) and
-            any(x.get('kind') == 'MANGLE' for x in objects) and
-            any(x.get('kind') == 'ROUTE' for x in objects), 'V7_OWNERSHIP')
-    return {'scope': 'lan-list' if scope == {'list':'LAN'} else 'scoped',
+    return {'legacy_scope_inferred_from_owned_rules':legacy_implicit,
+            'scope': 'lan-list' if scope == {'list':'LAN'} else 'scoped',
             'fasttrack_rule_present': j.get('fasttrack') is not None,
             'peer_default_allowed': False,
             'owned_routes': sum(x.get('kind') == 'ROUTE' for x in objects)}
@@ -130,6 +143,7 @@ def main():
     print('R81_25_SOURCE_JOURNALS='+json.dumps({'v7':len(found),'v6':len(six),
         'v7_lan_list':sum(x['scope']=='lan-list' for x in found.values()),
         'v7_scoped':sum(x['scope']=='scoped' for x in found.values()),
+        'v7_legacy_implicit':sum(x['legacy_scope_inferred_from_owned_rules'] for x in found.values()),
         'v7_fasttrack_rules':sum(x['fasttrack_rule_present'] for x in found.values()),
         'v7_owned_routes':sum(x['owned_routes'] for x in found.values()),
         'v6_owned_routes':sum(x['owned_routes'] for x in six),

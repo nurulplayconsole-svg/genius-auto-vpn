@@ -14,7 +14,8 @@ routes must not be captured. Existing IPv6 behavior is unchanged.
 This branch is **not an installer or an activated feature**. The reference
 classifier and tests define the exact desired behavior independently of
 the deployed routers. On the current VPS, the read-only preflight checks
-journal ownership and the current host prefix-gate dependency, without
+journal ownership (including pre-R67 LAN-scope journals with verified owned
+LAN mangle selectors) and the current host prefix-gate dependency, without
 printing credentials, peer addresses, or packet data.
 
 Before a production release:
