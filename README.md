@@ -408,3 +408,30 @@ the pinned R81.22A revision to resume only this incomplete lab; do not
 rerun the successful source readback/shared ingress or apply installation.
 Both v7 and v6 isolated checks must pass before closing the staged
 qualification. Actual target-network/kernel qualification remains separate.
+
+### R81.22A — accepted source and staged laboratory evidence (2026-11-28)
+
+The operator-provided source terminal result for revision
+`0fb651476580a5985f3d72491cb641486023ae90` is
+`R81_22A_FASTTRACK_ONLY_LAB_PASS`. Both synthetic v7 WireGuard and v6
+L2TP/PPP real-kernel directional FastTrack qualifications passed:
+80/80 UDP and 80/80 TCP messages each, zero slow outbound packets,
+160 slow reply packets per fast phase, exact gates, closed-target/ready
+and bound revocation for v6, withdrawal/revocation for v7, and the
+management probes. Both lab namespaces were cleaned up. The previous
+source live-fleet and shared-ingress passes were not repeated. The
+operator log reports zero production-firewall writes, router
+configuration writes and service restarts.
+
+This completes the currently requested source-side and isolated-lab
+preparation; it is not acceptance of a new VPS. The pinned bootstrap
+now selects that exact staged revision. For a future clean Ubuntu
+24.04 test VPS use `--plan` first; for an already shared VPS use
+`--coexist-plan` first. The latter refuses missing isolation and
+host-owner integration prerequisites rather than modifying an existing
+project. The actual target setup, trusted certificate, fleet reconnect
+and target-kernel qualification remain pending. Do not run the
+installer on the active source or mark any target production-ready
+based on this laboratory result. Do not enable concurrent duplicate
+router identities. Coexistence FastTrack remains disabled until the
+actual target is qualified.
