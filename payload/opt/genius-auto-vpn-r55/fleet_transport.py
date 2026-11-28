@@ -162,8 +162,9 @@ def bound_saved(bid,saved,permit):
             deadline=time.monotonic()+30
             return {k:rd.read_config(s,k,deadline) for k in keys}
         def lists(name):
-            if name!=tag+'-dst':raise ReviewRequired('LIST_QUERY_NOT_ALLOWED')
-            return read_named_list(s,name,time.monotonic()+15)
+            port='g8125-'+hashlib.sha256(('7:'+bid).encode()).hexdigest()[:12]+'-admit'
+            if name not in (tag+'-dst',port):raise ReviewRequired('LIST_QUERY_NOT_ALLOWED')
+            return read_named_list(s,name,time.monotonic()+30)
         def connections():return read_managed_connections(s,tag,time.monotonic()+20)
         def call(w):
             permit(w,gen)

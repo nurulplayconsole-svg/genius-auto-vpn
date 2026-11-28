@@ -175,3 +175,27 @@ still required and must not be inferred from this stage.
 
 Successful exact generation/plan stages have a clean durable qualification marker.
 Retrying the same bound plan reads back absence and skips previously completed writes.
+
+### R81.25H — opt-in integration candidate, not a production release
+
+R81.25G returned exact disabled-resource readback and cleanup on all six
+actual routers (86 v7 resources + 30 v6 resources). There is no need to
+repeat that stage or the prior packet lab. This candidate connects a
+separate port journal, timed static admission, port-specific mark and
+host gate to the v7/v6 synchronization code. It preserves the original
+prefix gates, excludes port-only flows from acceleration, and leaves
+the enable marker absent. The static coverage is computed from current
+topology and exclusions, never learned from traffic.
+
+The installer on the release branch is unchanged. Do not deploy the
+candidate payload on the existing VPS until the installed source
+controller and its dependencies have been checked against the exact
+baseline; the live R77 service may differ from the target R81 controller.
+Run only `python3 -B r8125_source_integration.py` for the next source check.
+It compares read-only code fingerprints and service bindings, then tests
+the **new** host ownership, ready lease renewal, prune and exact cleanup
+in isolated namespaces using the source kernel. It does not repeat
+RouterOS disabled-resource staging or the real-packet qualification.
+No credentials are read or output. A kernel PASS is not live activation.
+Migration and source-specific rollback, recovery enablement and the
+production cutover/readback still require qualification.

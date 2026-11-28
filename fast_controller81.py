@@ -64,7 +64,12 @@ def base_snapshot(rs):
         if v is not None and f.split([row])[1]:by[v].append(row)
         else:out.append(row)
     for v,ext in by.items():f.ownership(v,ext,allow_detached=True)
-    return out
+    # Verify and project the separately journaled extension from the two
+    # dedicated tables, never from any foreign table.
+    for v,table in f.TABLES.items():
+        own=[r for r in out if next(iter(r.values())).get('family')=='inet' and next(iter(r.values())).get('table')==table]
+        f._port.project(v,own)
+    return [r for r in out if not (next(iter(r.values())).get('family')=='inet' and next(iter(r.values())).get('table') in f.TABLES.values() and f._port.owned(r))]
 
 def relevant(rs):
     chains={(x['chain']['family'],x['chain']['table'],x['chain']['name']) for x in rs if 'chain'in x and (x['chain'].get('hook') in HOOKS or not x['chain'].get('hook')) and x['chain']['family'] in ('inet','ip','ip6','netdev','bridge')}
@@ -154,7 +159,7 @@ def check_main():
     with fleet.lock():
         m=v6_mapping()
         if m:
-            f.template(6,sorted(m));f.nft('-c','-f','-',stdin=f.draft(6,sorted(m)))
+            port=f._port.present(6,f.rows(6));f.template(6,sorted(m),port);f.nft('-c','-f','-',stdin=f.draft(6,sorted(m),port))
     # Verify explicit multiple-device reference regardless of connected count.
     f.template(6,['ppp0','ppp1'])
     log('R77_STATIC_AND_REFERENCE_PREFLIGHT=PASS')

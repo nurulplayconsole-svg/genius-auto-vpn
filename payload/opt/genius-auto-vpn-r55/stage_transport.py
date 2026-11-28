@@ -34,11 +34,12 @@ def allowed_command(words,tag):
         if set(f)!={'chain','action','out-interface','connection-mark','protocol','to-addresses','comment','disabled','place-before'} or f['chain']!='srcnat' or f['action']!='src-nat' or f['connection-mark']!=tag or f['out-interface']!='genius-auto-vpn-r16' or f['protocol'] not in ('tcp','udp') or not re.fullmatch(r'\*[0-9a-fA-F]+',f['place-before']):raise ReviewRequired('NAT_FIELDS')
 
 def read_named_list(s,name,deadline):
-    if not re.fullmatch(r'g47-[0-9a-f]{16}-dst(?:-b)?',name):raise ReviewRequired('LIST_NAME')
+    if not re.fullmatch(r'(?:g47-[0-9a-f]{16}-dst(?:-b)?|g8125-[0-9a-f]{12}-admit)',name):raise ReviewRequired('LIST_NAME')
     words=['/ip/firewall/address-list/print','=.proplist=.id,list,address,comment,timeout,dynamic,disabled','?list='+name]
     s.sendall(b''.join(api.encode_len(len(w.encode()))+w.encode() for w in words)+b'\0')
     rows=[];empty=False
-    for _ in range(258):
+    limit=2048 if name.startswith('g8125-') else 256
+    for _ in range(limit+2):
         sentence=[]
         for _ in range(16):
             w=api.read_word(s,deadline)
@@ -49,7 +50,7 @@ def read_named_list(s,name,deadline):
         kind=sentence[0]
         if kind=='!done':return rows
         if kind=='!empty' and not rows and not empty and len(sentence)==1:empty=True;continue
-        if kind!='!re' or empty or len(rows)>=256:raise ReviewRequired('LIST_REPLY')
+        if kind!='!re' or empty or len(rows)>=limit:raise ReviewRequired('LIST_REPLY')
         row={}
         for w in sentence[1:]:
             if not w.startswith('=') or '=' not in w[1:]:raise ReviewRequired('LIST_FIELD')

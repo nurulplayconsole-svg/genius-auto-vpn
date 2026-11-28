@@ -3,6 +3,8 @@ import contextlib,concurrent.futures,datetime as dt,json,os,re,sys,time
 from pathlib import Path
 import fleet as f
 import route71 as r
+from fleet import _fast77 as portfast
+import port_host81 as ports
 # Verified installed policy validator and nft interval parser.
 sys.path.append('/opt/genius-auto-vpn-r55')
 from policy_snapshot import validate,utc
@@ -66,23 +68,26 @@ def replace(ready,targets,ttl=LEASE):
     need(ready_coverage(elements('ready'),ttl)==ready,'READY_READBACK')
     need(timed_coverage(elements('targets'),ttl)==tuple(targets),'TARGET_READBACK')
 def close():
-    with locked():replace({},())
+    with locked():
+        replace({},())
+        if ports.present(6,portfast.rows(6)):ports.close(6,portfast)
 def guard(rrow,dev,index,expiry):
     need(time.time()<expiry,'FEED_STALE')
     with locked() as d:
         now=f.find(d,rrow['name']);need(now and now['control']=='active' and now.get('api',{}).get('gen')==rrow['api']['gen'],'REGISTRY_CHANGED')
         addr=f.peer(now['slot'])
         rec=json.loads(f.read(f.RUN/dev));need(rec=={'ifindex':index,'user':f.login(now['slot']),'ip':addr} and int(Path('/sys/class/net',dev,'ifindex').read_text())==index,'PPP_BINDING_CHANGED')
-def one(row,dev,targets,expiry):
+def one(row,dev,targets,expiry,port_enabled=False):
     x={'slot':row['slot'],'name':row['name'],'ip':f.peer(row['slot']),'gen':row['api']['gen']}
     try:
         idx=int(Path('/sys/class/net',dev,'ifindex').read_text())
         check=lambda:guard(row,dev,idx,expiry)
         check()
         with r.Client(row,dev) as c:
-            n=r.Sync(row,c,f.STATE/('route71-'+str(row['slot'])+'.json'),check).sync(targets)
+            sync=r.Sync(row,c,f.STATE/('route71-'+str(row['slot'])+'.json'),check)
+            n=sync.sync(targets,port_enabled=port_enabled)
         check()
-        return dict(x,status='SYNCED',prefixes=n)
+        return dict(x,status='SYNCED',prefixes=n,port_ready=sync.port_ready,port_review=sync.port_review)
     except Exception as e:return dict(x,status='REVIEW',reason=reason(e))
 def cycle():
     targets,rev,age=policy();environment()
@@ -95,8 +100,16 @@ def cycle():
         # Withdrawals fenced atomically at start. Keep already-proven current peers only.
         prior={f.peer(x['slot']):links[f.peer(x['slot'])] for x in eligible if (x['slot'],x['api']['gen']) in oldgood}
         replace(prior,targets,ttl)
+        port_enabled=False
+        try:
+            if ports.enabled():
+                ports.ensure(6,portfast)
+                ports.prune(6,portfast,{f.peer(x['slot']):links[f.peer(x['slot'])] for x in eligible})
+                port_enabled=True
+            elif ports.present(6,portfast.rows(6)):ports.close(6,portfast)
+        except Exception as exc:print('R8125_V6_HOST_REVIEW='+type(exc).__name__,flush=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-        results=list(pool.map(lambda x:one(x,links[f.peer(x['slot'])],targets,expiry),eligible))
+        results=list(pool.map(lambda x:one(x,links[f.peer(x['slot'])],targets,expiry,port_enabled),eligible))
     with locked() as d:
         live=f.refresh(d);current={x['slot']:x for x in d['rows'] if x['control']=='active'}
         good={}
@@ -108,8 +121,14 @@ def cycle():
             good[x['ip']]=live[x['ip']]
         ttl=min(LEASE,int(expiry-time.time()));need(ttl>0,'FEED_STALE')
         replace(good,targets,ttl)
+        portgood={x['ip']:good[x['ip']] for x in results if x.get('port_ready') is True and x['ip'] in good}
+        if port_enabled:
+            try:ports.replace(6,portfast,portgood)
+            except Exception as exc:
+                portgood={};print('R8125_V6_HOST_REVIEW='+type(exc).__name__,flush=True)
         result={'updated':int(time.time()),'lease_until':int(time.time())+ttl,'prefixes':len(targets),'revision':rev,'feed_age_seconds':age,'enrolled':len(rows),'ready':len(eligible),'synced':len(good),'review':sum(x['status']=='REVIEW' for x in results),'waiting':len(rows)-len(eligible)+sum(x['status']=='WAITING' for x in results),'rows':results}
         result['status']='REVIEW' if result['review'] else 'SYNCED' if good else 'WAITING'
+        result.update(port_policy_enabled=port_enabled,port_synced=len(portgood),port_review=len(good)-len(portgood) if port_enabled else 0)
         report(result)
     print('R71_STATUS='+json.dumps({k:v for k,v in result.items() if k!='rows'},separators=(',',':')),flush=True)
 def main():

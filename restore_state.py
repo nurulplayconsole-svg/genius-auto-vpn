@@ -127,7 +127,7 @@ def plan(files, validate_registry):
             if slot in v6:
                 need(j.get('binding')==v6[slot],'V6_JOURNAL_BINDING')
             else:dormant+=1
-        if j.get('pending') is not None:pending+=1
+        if j.get('pending') is not None or (j.get('port81') or {}).get('pending') is not None:pending+=1
         journals+=1
     # No old administrators or sessions are activated. New owner is initialized
     # separately. No old host firewall state, leases, runtime status or caches

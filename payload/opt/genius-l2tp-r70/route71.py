@@ -1,5 +1,8 @@
 """R71: bounded plain API over bound PPP, source-scoped v6 routing, exact durable ownership."""
-import hashlib, ipaddress as ip, json, re, secrets, socket, time, contextlib
+import hashlib, ipaddress as ip, json, re, secrets, socket, time, contextlib, sys
+if "/opt/genius-fast77" not in sys.path:sys.path.append("/opt/genius-fast77")
+import port_runtime81 as port
+import r8125_router_intent as portplan
 from pathlib import Path
 import fleet as f
 import api_read as wire
@@ -277,10 +280,39 @@ class Sync:
         c=spec['comment']
         if c not in owned:self.add(path,spec,place)
         else:need(match(stable(path,owned[c]),spec) and active(owned[c]),'RULE_DRIFT')
-    def sync(self,targets):
-        self.load()
+    def port_engine(self):
+        inv={v:k for k,v in port.PATHS.items()}
+        def call(w):
+            need(port.permit(self.j,w),'PORT_NONJOURNALED_WRITE')
+            self.guard()
+            return bounded(self.c.s,w)
+        def listed(name):return self.c.read(LIST,None,['?list='+name])
+        return port.Runtime(self.j,self.save,lambda k:self.c.read(port.PATHS[k]),call,self.guard,listed)
+    def port_view(self,engine):
+        # Full exact verification before projecting only exact comments from
+        # reduced-proplist queries used by the legacy scope check.
+        if not port.state(self.j):return self.c
+        engine.project(engine.rows())
+        owned={a['fields']['comment']:a['row'] for a in engine.p['objects'] if a.get('row') is not None}
+        c=self.c
+        class View:
+            def read(_,path,fields=None,q=()):
+                rows=c.read(path,fields,q)
+                if path not in (ROUTE,MANGLE,NAT):return rows
+                out=[]
+                for row in rows:
+                    cm=row.get('comment')
+                    if cm not in owned:out.append(row);continue
+                    before=owned[cm]
+                    need(all(row.get(k)==v for k,v in before.items() if k in row and k not in ('active','inactive','gateway-status','immediate-gw','age','scope','target-scope','bytes','packets')),'PORT_PROJECTED_ROW_DRIFT')
+                return out
+        return View()
+    def sync(self,targets,port_enabled=False):
+        self.load();engine=self.port_engine();engine.resolve()
+        self.port_ready=False;self.port_review=None
+        if not port_enabled:engine.withdraw()
         for path in PATHS:self.owned(path)
-        sc=scope(self.c,self.r,targets,self.tag)
+        sc=scope(self.port_view(engine),self.r,targets,self.tag)
         if self.j['scope'] is None:self.j['scope']=[list(x) for x in sc];self.save()
         need(self.j['scope']==[list(x) for x in sc],'LAN_SCOPE_DRIFT')
         # Marked table has explicit feed routes only, never a default route.
@@ -315,4 +347,15 @@ class Sync:
         need(set(rr)==set(desired) and all(x.get('active')=='true' for x in rr.values()),'ROUTE_ACTIVE_READBACK')
         need(set(ll)==set(leases) and all(seconds(x['timeout'])>60 for x in ll.values()),'LIST_READBACK')
         need(set(self.owned(MANGLE)[1])==want_m and set(self.owned(NAT)[1])=={ns['comment']},'RULE_COUNT')
+        if port_enabled:
+            try:
+                projected=engine.project(engine.rows()) if engine.p else {k:self.c.read(port.PATHS[k]) for k in ('ROUTE','MANGLE','NAT')}
+                ids={x['.id'] for x in rr.values()}
+                protected=portplan.foreign_exclusions(projected['ROUTE'],ids,self.c.read('/ip/address/','address,interface,disabled,invalid,dynamic'))
+                draft=portplan.intent(6,self.tag[4:],f.peer(self.r['slot']),f.PUBLIC,sc,protected)
+                self.port_ready=engine.sync(6,draft)
+                engine.project(engine.rows())
+            except Exception as exc:
+                self.port_ready=False;z=str(exc)
+                self.port_review=z if re.fullmatch('[A-Z0-9_]{1,100}',z) else type(exc).__name__
         return len(rr)

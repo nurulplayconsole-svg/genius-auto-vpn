@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 sys.path.append('/opt/genius-fast77')
 import fast77 as _fast77
+import port_host81 as ports
 import json,ipaddress,subprocess
 from copy import deepcopy
 from durable_router_stage import Store
@@ -107,6 +108,7 @@ class Host:
         # under the same lock used by the controller.
         with _fast77.lock():
             _fast77.remove(7)
+            if ports.present(7,_fast77.rows(7)):ports.close(7,_fast77)
             return self._close()
     def _close(self):
         j=self.store.load();base,owned=partition(self.read())

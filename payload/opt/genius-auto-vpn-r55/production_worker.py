@@ -81,7 +81,7 @@ def main():
             with bound_saved(bid,creds,lambda w,g:permit(store,w,g,guard_plan)) as (row,server,read,call,lists,connections,gen):
                 if row['ip']!=p['ip']:raise ReviewRequired('PEER_IP_CHANGED')
                 router=Router(store,bid,row['ip'],gen,read,call,lists,connections,guard)
-                rr=router.retire(row,server) if p['retire'] else router.sync(row,server,() if p['paused'] else target)
+                rr=router.retire(row,server) if p['retire'] else router.sync(row,server,() if p['paused'] else target,port_enabled=d.get('port_enabled') is True and not p['paused'])
         return {'binding':bid,'ok':True,**rr}
     report,cursor=fleet_scheduler.run(d['peers'],work,read_cursor());save_cursor(cursor)
     for r in report:

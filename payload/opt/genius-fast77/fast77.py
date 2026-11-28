@@ -1,8 +1,10 @@
 """R77: exact same-table one-way flowtable extension, original gates retained."""
-import contextlib, copy, fcntl, json, os, re, secrets, stat, subprocess, tempfile, threading, time
+import contextlib, copy, fcntl, json, os, re, secrets, stat, subprocess, tempfile, threading, time, sys
 from pathlib import Path
 
 HERE=Path(__file__).resolve().parent
+if str(HERE) not in sys.path:sys.path.append(str(HERE))
+import port_host81 as _port
 RUN=Path('/run/genius-fast77')
 LOCK=Path('/var/lib/genius-l2tp-r70/.r77-lock')
 TABLES={7:'genius_auto_vpn_r8',6:'genius_l2tp_r70'}
@@ -73,7 +75,7 @@ def valid_devices(v,devices):
     else:need(v==6 and all(isinstance(x,str) and re.fullmatch(r'ppp[0-9]+',x) for x in devices),'R77_PPP_DEVICE')
     return devices
 
-def draft(v,devices):
+def draft(v,devices,port=False):
     devs=valid_devices(v,devices)
     ds=', '.join('"'+x+'"' for x in devs)
     scope=ds if len(devs)==1 else '{ '+ds+' }'
@@ -83,6 +85,8 @@ def draft(v,devices):
         mark='0x47333601'
     else:
         guard=['ip daddr 10.253.247.1 return','meta nfproto ipv4 iifname . ip saddr != @bound drop','meta nfproto ipv4 iifname . ip saddr != @ready drop','meta nfproto ipv4 ip daddr != @targets drop']
+        if port:
+            guard.insert(-1,'meta nfproto ipv4 iifname . ip saddr @bound iifname . ip saddr @ready iifname . ip saddr @r8125_ready ip daddr != @r8125_protected meta l4proto { tcp, udp } th dport @r8125_ports return comment "R8125-PORT-INGRESS"')
         body='iifname . ip saddr @bound iifname . ip saddr @ready ip daddr @targets'
         mark='0x47373101'
     t='inet '+TABLES[v]
@@ -189,7 +193,7 @@ def base_rows(v,read=None):
         rs=rows(v) if read is None else read()
         base,ext=split(rs)
         ownership(v,ext,allow_detached=True)
-        return base
+        return _port.project(v,base)
 
 def deletion(v,ext):
     t='inet '+TABLES[v];named={ident(x) for x in ext}
@@ -215,7 +219,7 @@ def remove(v):
             need(not split(rows(v))[1],'R77_REMOVE_READBACK')
         (RUN/f'v{v}.json').unlink(missing_ok=True)
 
-def template(v,devices):
+def template(v,devices,port=False):
     """Build reference objects with the actual server kernel/nft in a namespace.
     Never add a dummy device or table in the production namespace."""
     validate=valid_devices(v,devices)
@@ -226,11 +230,12 @@ def template(v,devices):
         ex('ip','-batch','-',stdin=''.join(f'link add {dev} type dummy\nlink set {dev} up\n' for dev in validate))
         t='inet '+TABLES[v]
         specs=([('r36_armed','ipv4_addr'),('r55_sources','ipv4_addr'),('r55_destinations','ipv4_addr')] if v==7 else [('bound','ifname . ipv4_addr'),('ready','ifname . ipv4_addr'),('targets','ipv4_addr')])
-        s=f'add table {t}\n'+''.join(f'add set {t} {n} {{ type {ty}; }}\n' for n,ty in specs)+draft(v,devices)
+        if v==6 and port:specs += [('r8125_ready','ifname . ipv4_addr'),('r8125_protected','ipv4_addr'),('r8125_ports','inet_service')]
+        s=f'add table {t}\n'+''.join(f'add set {t} {n} {{ type {ty}; }}\n' for n,ty in specs)+draft(v,devices,port)
         ex('/usr/sbin/nft','-c','-f','-',stdin=s)
         ex('/usr/sbin/nft','-f','-',stdin=s)
         _,ext=split(json.loads(ex('/usr/sbin/nft','-j','-s','list','table','inet',TABLES[v]))['nftables'])
-        need(len(ext)==(7 if v==7 else 8),'R77_REFERENCE_OBJECT_COUNT')
+        need(len(ext)==(7 if v==7 else 9 if port else 8),'R77_REFERENCE_OBJECT_COUNT')
         return [normalize(x) for x in ext]
     finally:cmd('ip','netns','del',ns)
 
@@ -238,17 +243,19 @@ def attach(v,mapping):
     """mapping {ifname:ifindex}, all verified by caller; recreate on index change."""
     devices=sorted(mapping)
     with lock():
-        _,ext=split(rows(v))
+        base,ext=split(rows(v))
+        port=v==6 and _port.present(v,base)
         d=ownership(v,ext,allow_detached=True)
-        if d and d['devices']==mapping and exact(ext,d['expected']):return False
+        old_port=any(r.get('rule',{}).get('comment')==_port.INGRESS for r in ext)
+        if d and d['devices']==mapping and exact(ext,d['expected']) and port==old_port:return False
         if ext:remove(v)
         if not devices:return False
-        expected=template(v,devices)
+        expected=template(v,devices,port)
         # Never attach to a same-name replacement during reference generation.
         need(all(int(Path('/sys/class/net',n,'ifindex').read_text())==i for n,i in mapping.items()),'R77_INTERFACE_CHANGED')
         d={'version':v,'devices':mapping,'expected':expected,'handles':{}}
         write_state(v,d)
-        apply(draft(v,devices))
+        apply(draft(v,devices,port))
         _,actual=split(rows(v))
         need(exact(actual,expected),'R77_INSTALL_READBACK')
         d['handles']=handle_list(actual);write_state(v,d)

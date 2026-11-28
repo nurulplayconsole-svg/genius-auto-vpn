@@ -8,6 +8,8 @@ from reconcile import binding,canonical,ReviewRequired
 from enrollment import address,public_key
 from policy_snapshot import validate,utc
 from production_host import Host,closed
+import fast77 as portfast
+import port_host81 as ports
 from host_review_live import cmd,wait_idle,journal_idle
 from gate import wan_from
 import r56_report
@@ -99,7 +101,16 @@ def tick(host):
     # Both new admissions surfaces converge to the same authoritative union.
     # Host withdrawal is committed first; old established flows remain allowed.
     host.replace([p['ip'] for p in peers],[p['ip'] for p in enabled],targets)
-    d={'targets':list(targets),'peers':ready,'expires':time.time()+850,'revision':revision}
+    port_enabled=False
+    try:
+        if ports.enabled():
+            ports.ensure(7,portfast)
+            ports.prune(7,portfast,{p['ip']:'g-auto-v7' for p in enabled})
+            port_enabled=True
+        elif ports.present(7,portfast.rows(7)):ports.close(7,portfast)
+    except Exception as exc:
+        emit('R8125_V7_HOST_REVIEW='+type(exc).__name__)
+    d={'targets':list(targets),'peers':ready,'expires':time.time()+850,'revision':revision,'port_enabled':port_enabled}
     atomic(RUN/'plan.json',d,0o644)
     try:report=worker('sync') if ready else []
     finally:(RUN/'plan.json').unlink(missing_ok=True)
@@ -112,7 +123,13 @@ def tick(host):
     # tunnel and established flows remain armed for drain.
     if good!={p['binding'] for p in enabled}:
         host.replace([p['ip'] for p in peers],[p['ip'] for p in enabled if p['binding'] in good],targets)
+    port_good={r['binding'] for r in report if r.get('port_ready') is True}&good
+    if port_enabled:
+        try:ports.replace(7,portfast,{p['ip']:'g-auto-v7' for p in enabled if p['binding'] in port_good})
+        except Exception as exc:
+            port_good=set();emit('R8125_V7_HOST_REVIEW='+type(exc).__name__)
     summary={'updated':int(time.time()),'prefixes':len(targets),'feed_age_seconds':age,'revision':revision,'enrolled_managed':len(peers),'ready':len(ready),'synced':len(good),'waiting':len(peers)-len(ready),'review':len(ready)-len(passed),'paused':sum(p['paused'] for p in peers),'retirement_requested':sum(p.get('retire',False) for p in peers),'draining':sum(max(0,r.get('draining',0)) for r in report if r.get('ok') is True),'unknown_drain':sum(r.get('draining')==-1 for r in report),'status':'REVIEW' if len(passed)!=len(ready) else ('WAITING' if not ready else ('SYNCED' if enabled else 'PAUSED'))}
+    summary.update(port_policy_enabled=port_enabled,port_synced=len(port_good),port_review=len(enabled)-len(port_good) if port_enabled else 0)
     atomic(STATE/'status.json',summary)
     emit('R55_STATUS='+json.dumps(summary,separators=(',',':')))
     # Reporting errors never invalidate or interrupt an accepted routing tick.

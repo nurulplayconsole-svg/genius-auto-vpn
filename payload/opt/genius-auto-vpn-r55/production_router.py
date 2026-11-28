@@ -1,7 +1,15 @@
 """Durable per-router add/withdrawal. Fixed R46/R47 shapes, exact binding,
 journal before every API mutation, timed admission, no default route."""
 from copy import deepcopy
-import time,ipaddress
+import time,ipaddress,sys,re
+from pathlib import Path
+if "/opt/genius-fast77" not in sys.path:sys.path.append("/opt/genius-fast77")
+import port_runtime81 as port
+import port_plan_live81 as portplan
+import ownership_read as _rd
+from onboard67 import TOPO
+from enrollment import PUBLIC_IPV4
+portplan.extend_queries(_rd)
 from router_executor import PATH,words,identifier,expected_row
 from onboard67 import LEGACY,ownership_projection,preflight,specs,validate_scope,validate_rules,rule_details
 from router_plan import resources,WG
@@ -235,7 +243,7 @@ class Router:
 
     def attest(self,desired=(),isolation_cleanup=False):
         # One full snapshot, rather than a connection for each object.
-        now=self.read(KEYS)
+        now=self.port_engine().project(self.read(KEYS))
         for k,bkey in (('PEER','peer'),('FILTER','fasttrack')):
             if self.j[bkey] is not None:need(one(now[k],identifier(self.j[bkey]))==self.j[bkey],'BASE_DRIFT')
         owned=set()
@@ -322,7 +330,27 @@ class Router:
             need(not any(prefix(r.get('address'))==d['prefix'] for r in self.lists(self.slot)),'PENDING_LIST_ADD_UNKNOWN_ID_REVIEW')
         else:raise ReviewRequired('PENDING_UNKNOWN')
         self.j['pending']=None;self.save()
-    def sync(self,p,server,desired):
+    def port_engine(self):
+        return port.Runtime(self.j,self.save,lambda k:self.read((k,))[k],self.call,self.guard,self.lists,
+            prepare=self.prepare_ports,nat_anchor=self.j.get('nat_anchor'),rules=lambda:self.read(('R67_RULE',))['R67_RULE'])
+    def prepare_ports(self):
+        p=port.state(self.j)
+        if not p['expanded']:
+            p['ft_before']=self.j['fasttrack']['connection-mark'] if self.j['fasttrack'] and 'connection-mark' in self.j['fasttrack'] else None
+            p['expanded']=True;self.save()
+        self.base_edit('PEER','allowed-address','0.0.0.0/0')
+        if self.j['fasttrack']:self.base_edit('FILTER','connection-mark','no-mark')
+    def prefix_allowed(self,prefixes):
+        p=port.state(self.j)
+        return '0.0.0.0/0' if p and p.get('expanded') else ','.join((GATEWAY,*prefixes))
+    def withdraw_ports(self):
+        p=port.state(self.j)
+        if not p:return
+        prev=p.get('ft_before')
+        self.port_engine().withdraw()
+        self.base_edit('PEER','allowed-address',','.join((GATEWAY,*self.routes())))
+        if self.j['fasttrack'] and prev is not None:self.base_edit('FILTER','connection-mark',prev)
+    def sync(self,p,server,desired,port_enabled=False):
         desired=canonical(desired);self.guard();self.peer_row=p;self.server_key=server
         self.j=self.s.load()
         if not self.j:
@@ -335,6 +363,8 @@ class Router:
         need((self.j['binding'],self.j['generation'],self.j['ip'],self.j['tag'])==(self.bid,self.gen,self.ip,self.tag),'JOURNAL_BINDING_CHANGED')
         need(self.j['state']=='OWNED','ROUTER_RETIRE_IN_PROGRESS')
         self.resolve_pending()
+        self.port_engine().resolve()
+        if not port_enabled:self.withdraw_ports()
         now=self.recover_or_attest(desired)
         for a in now['ADDR']:
             if a.get('disabled')=='true':continue
@@ -359,7 +389,7 @@ class Router:
         self.attest(desired)
         for k,f in ss:
             if k=='ROUTE':self.add(k,f)
-        if union:self.base_edit('PEER','allowed-address',','.join((GATEWAY,*union)))
+        if union:self.base_edit('PEER','allowed-address',self.prefix_allowed(union))
         if self.j['fasttrack'] and self.j['fasttrack'].get('connection-mark','')!='no-mark':
             self.base_edit('FILTER','connection-mark','!'+self.tag)
         for k,f in ss:
@@ -387,9 +417,22 @@ class Router:
                     need({v[0] for v in self.refresh_entries().values()}==set(desired),'DRAIN_ADMISSION_DRIFT')
                     for a in list(self.j['objects']):
                         if a['kind']=='ROUTE' and a['fields']['dst-address'] not in desired:self.remove_route(a)
-                    self.base_edit('PEER','allowed-address',','.join((GATEWAY,*desired)))
-        self.attest(desired)
-        return {'routes':len(self.routes()),'admitted':len(desired),'draining':draining}
+                    self.base_edit('PEER','allowed-address',self.prefix_allowed(desired))
+        now=self.attest(desired)
+        result={'routes':len(self.routes()),'admitted':len(desired),'draining':draining}
+        if port_enabled:
+            try:
+                draft=portplan.v7(self,now,PUBLIC_IPV4,TOPO,rule_details)
+                self.port_engine().sync(7,draft)
+                self.attest(desired)
+                result['port_ready']=True
+            except Exception as exc:
+                # The root controller will not renew this peer's separate
+                # port lease. Prefix proof was completed independently.
+                result['port_ready']=False
+                reason=str(exc)
+                result['port_review']=reason if re.fullmatch('[A-Z0-9_]{1,100}',reason) else type(exc).__name__
+        return result
 
     def retire(self,p,server):
         """Only after a host-fenced request. Offline/unknown never counts as clean."""
@@ -429,4 +472,4 @@ class Router:
 def permit(store,w,generation,guard):
     guard()
     j=store.load()
-    need(j and j.get('generation')==generation and j.get('pending') and j['pending']['words']==w,'NONJOURNALED_PRODUCTION_WRITE')
+    need(j and j.get('generation')==generation and ((j.get('pending') and j['pending']['words']==w) or port.permit(j,w)),'NONJOURNALED_PRODUCTION_WRITE')

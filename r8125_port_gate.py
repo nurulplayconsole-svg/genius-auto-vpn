@@ -15,7 +15,7 @@ READY='r8125_ready'; PORTSET='r8125_ports'; BLOCK='r8125_protected'
 def need(ok,code):
     if not ok:raise ValueError(code)
 
-def gate(version,wan,endpoint,*,v6_ingress_anchor=None):
+def gate(version,wan,endpoint,*,v6_ingress_anchor=None,managed_ingress=False):
     need(version in TABLES,'VERSION')
     need(re.fullmatch(r'[A-Za-z0-9_.-]{1,15}',wan) and wan not in ('lo','g-auto-v7') and not wan.startswith('ppp'),'WAN')
     table='inet '+TABLES[version]; mark=MARKS[version]
@@ -33,11 +33,11 @@ def gate(version,wan,endpoint,*,v6_ingress_anchor=None):
         orig=f'iifname . ip saddr @bound iifname . ip saddr @ready iifname . ip saddr @{READY} oifname "{wan}"'
         back=f'iifname "{wan}" oifname . ip daddr @bound oifname . ip daddr @ready oifname . ip daddr @{READY}'
         feed='targets'; nat='natout'; nat_scope=f'oifname "{wan}" ip saddr 10.253.247.0/24'
-        need(type(v6_ingress_anchor) is int and v6_ingress_anchor>0,'V6_INGRESS_ANCHOR')
+        need(managed_ingress or (type(v6_ingress_anchor) is int and v6_ingress_anchor>0),'V6_INGRESS_ANCHOR')
         # Only extend the existing target fence. The earlier bound and ready
         # checks still apply, and the original directional flowtable can only
         # accelerate its own prefix mark.
-        lines.append(f'insert rule {table} r77_ingress position {v6_ingress_anchor} meta nfproto ipv4 iifname . ip saddr @bound iifname . ip saddr @ready iifname . ip saddr @{READY} ip daddr != @{BLOCK} meta l4proto {{ tcp, udp }} th dport @{PORTSET} return comment "R8125-PORT-INGRESS"')
+        if not managed_ingress:lines.append(f'insert rule {table} r77_ingress position {v6_ingress_anchor} meta nfproto ipv4 iifname . ip saddr @bound iifname . ip saddr @ready iifname . ip saddr @{READY} ip daddr != @{BLOCK} meta l4proto {{ tcp, udp }} th dport @{PORTSET} return comment "R8125-PORT-INGRESS"')
     f=f'insert rule {table} forward'
     om=f'{orig} ip daddr != @{BLOCK} meta l4proto {{ tcp, udp }} th dport @{PORTSET} ct direction original'
     bm=f'{back} ip saddr != @{BLOCK} meta l4proto {{ tcp, udp }} th sport @{PORTSET} ct direction reply'
