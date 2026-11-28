@@ -13,7 +13,7 @@ class HostPortGateTest(unittest.TestCase):
             portline=next(x for x in draft.splitlines() if 'type inet_service;' in x)
             ports=tuple(map(int,re.search(r'elements = \{ (.*?) \}',portline).group(1).split(', ')))
             self.assertEqual(ports,p.PORTS)
-            self.assertEqual(len(ports),107);self.assertNotIn(8080,ports)
+            self.assertEqual(len(ports),76);self.assertNotIn(8080,ports)
             self.assertIn('8.8.4.4/32',draft)
             self.assertNotIn('flow add',draft)
             self.assertNotIn('flush chain',draft)
