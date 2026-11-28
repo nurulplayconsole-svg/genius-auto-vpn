@@ -140,3 +140,38 @@ with unresolved scope, or no remaining proven LAN source is never accepted
 by this exception. Report the number of excluded foreign WG members.
 This is LAN-only qualification, not a change to existing remote tunnel
 traffic. No production mutation; previous v6 and packet passes retained.
+
+### R81.25G — actual disabled RouterOS resource qualification
+
+Source acceptance R81.25F passed all four v7 router plans (86 planned
+resources, five source scopes); the previous v6 readback passed both routers
+(30 planned resources, two scopes). No configuration had been changed.
+The next explicit mode is:
+```
+python3 -B source_port_router81.py --disabled-stage
+```
+It adds and reads back only the compiled disabled route, mangle and NAT
+resources, and a separate empty v7 table. All objects are removed again.
+This is not a peer, FastTrack, lease, firewall or service activation.
+The source still uses the exact bound existing RouterOS API and ownership
+proof. All writes are constrained to the new tag and exact journaled
+commands. Router ID from RouterOS acknowledgement is persisted before
+checking the disabled fields; port range normalization is accepted only
+if the exact selected set is equal. On API error a new bound connection
+attempts cleanup. Unknown, enabled, changed, or foreign-referenced
+objects are never blindly removed. A stale unresolved routing table
+reference stops table creation. The disabled default route is added last
+and removed first. The v7 per-router production journal lock is held so
+the existing reconciler cannot edit the same router during staging;
+if a sync tick overlaps, it may temporarily report a busy/review peer.
+The v6 binding guard verifies registry generation and active authenticated
+PPP ifindex. No existing resource may be changed; the original v7
+ownership proof is rerun after cleanup, and the v6 fixed journal readback
+is checked. A killed process can leave a disabled journal requiring
+`--cleanup-stage` on the same source, once the router is reachable.
+The current qualification does not verify marked-route activation or
+change the live prefix/port host admission. Production integration is
+still required and must not be inferred from this stage.
+
+Successful exact generation/plan stages have a clean durable qualification marker.
+Retrying the same bound plan reads back absence and skips previously completed writes.
