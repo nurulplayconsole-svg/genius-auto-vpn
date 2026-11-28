@@ -168,6 +168,37 @@ def states():
         ret[p['ip']]={'domain':v==DOMAIN,'pending':bool(j.get('pending')),'status':p['status'],'updated':d['summary']['updated']}
     return ret
 
+def wait_quiescent(ip=None,seconds=360,require_domain=False):
+    # Ordinary routing cycles briefly journal list/route refreshes. Wait for
+    # a complete clean cycle instead of treating such a moment as a fault.
+    # Never override an actually pending operation or a REVIEW report.
+    end=time.monotonic()+seconds
+    last=None
+    while time.monotonic()<end:
+        try:
+            cur=states()
+            selected=cur if ip is None else {ip:cur[ip]}
+            last=selected
+            if all(x['status']=='SYNCED' and not x['pending'] and
+                   (not require_domain or x['domain']) for x in selected.values()):
+                return cur
+        except (OSError,ValueError,Review,KeyError):pass
+        time.sleep(2)
+    if last is not None:
+        print('R81_V7_WAIT_STATE='+json.dumps(last,sort_keys=True),flush=True)
+    raise Review('PEER_NOT_QUIESCENT_TIMEOUT')
+
+def diagnostics():
+    # Existing review reasons only; never echo arbitrary journal contents.
+    p=subprocess.run(['journalctl','-u','genius-auto-vpn-r55.service','--since','10 minutes ago','--no-pager','-o','cat'],capture_output=True,text=True,timeout=15)
+    reasons=[]
+    for line in p.stdout.splitlines():
+        if line.startswith('PEER_SYNC_REVIEW='):
+            code=line.partition('=')[2]
+            if code and len(code)<=80 and all(c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_' for c in code):
+                reasons.append(code)
+    print('R81_V7_RECENT_REVIEW_CODES='+json.dumps(reasons[-20:]),flush=True)
+
 def permit(ips):
     need(dns_ok(),'DNS_MISMATCH')
     atomic(GATE,json.dumps({'schema':1,'expires':time.time()+1200,'ips':ips}).encode(),0o644)
@@ -208,15 +239,40 @@ def install():
 
 def main():
     a=argparse.ArgumentParser()
-    a.add_argument('--apply',action='store_true');args=a.parse_args()
+    modes=a.add_mutually_exclusive_group()
+    modes.add_argument('--apply',action='store_true')
+    modes.add_argument('--resume',action='store_true');args=a.parse_args()
     need(os.geteuid()==0,'ROOT_REQUIRED')
     lockfd=os.open('/run/lock/genius-r81-v7-domain.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
     fcntl.flock(lockfd,fcntl.LOCK_EX|fcntl.LOCK_NB)
     need(dns_ok(),'DNS_MISMATCH');health()
     files=install()
-    cur=states()
+    if args.resume:
+        need(all(b==new for p,st,b,new in files),'RESUME_REQUIRES_INSTALLED_PATCHES')
+        need(not GATE.is_symlink(),'GATE_SYMLINK')
+        if GATE.exists():check_file(GATE)
+        clear_gate()
+        try:
+            for ip in IPS:
+                old=wait_quiescent(ip)[ip]
+                if old['domain']:
+                    print('R81_V7_ALREADY_VERIFIED='+ip,flush=True);continue
+                print('R81_V7_DOMAIN_CANARY='+ip,flush=True)
+                after=max(old['updated'],int(time.time()))
+                permit([ip])
+                wait_for(ip,after)
+                clear_gate()
+            wait_quiescent(require_domain=True)
+            print('R81_V7_DOMAIN_MIGRATED=4')
+            print('SERVICE_RESTARTS=0')
+            print('RESULT=R81_V7_DOMAIN_MIGRATION_PASS')
+        except Review:
+            diagnostics()
+            raise
+        finally:clear_gate()
+        return
+    cur=wait_quiescent()
     print('R81_V7_SOURCE_STATE='+json.dumps(cur,sort_keys=True),flush=True)
-    need(all(x['status']=='SYNCED' and not x['pending'] for x in cur.values()),'FLEET_NOT_QUIESCENT')
     if not args.apply:print('RESULT=R81_V7_DOMAIN_PREFLIGHT_PASS');return
     need(not GATE.is_symlink(),'GATE_SYMLINK')
     # Mark the operation closed before installing compatible code.
@@ -240,15 +296,14 @@ def main():
         run('systemctl','restart','genius-auto-vpn-r15-broker.service','genius-auto-vpn-r5-backend.service',timeout=60)
         health()
         for ip in IPS:
-            old=states()[ip]
-            if old['domain'] and not old['pending'] and old['status']=='SYNCED':continue
-            need(not old['pending'] and old['status']=='SYNCED','PEER_NOT_QUIESCENT')
+            old=wait_quiescent(ip)[ip]
+            if old['domain']:continue
             print('R81_V7_DOMAIN_CANARY='+ip,flush=True)
             after=max(old['updated'],int(time.time()))
             permit([ip])
             wait_for(ip,after)
             clear_gate()
-        need(all(x['domain'] and not x['pending'] and x['status']=='SYNCED' for x in states().values()),'FINAL_V7_READBACK')
+        wait_quiescent(require_domain=True)
         print('R81_V7_DOMAIN_MIGRATED=4')
         print('VPN_ROUTING_FASTTRACK_SERVICES_RESTARTED=NO')
         print('RESULT=R81_V7_DOMAIN_MIGRATION_PASS')

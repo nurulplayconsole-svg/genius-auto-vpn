@@ -64,6 +64,24 @@ class Tests(unittest.TestCase):
     def test_baseline_drift_refused(self):
         r=R();r.j['original_peer']['endpoint-address']='other'
         with self.assertRaises(Review):r.migrate_domain()
+    def test_busy_wait(self):
+        ip=m.IPS[0]
+        busy={ip:{'status':'SYNCED','pending':True,'domain':False}}
+        ready={ip:{'status':'SYNCED','pending':False,'domain':False}}
+        with patch.object(m,'states',side_effect=[busy,ready]),patch.object(m.time,'sleep'):
+            self.assertEqual(m.wait_quiescent(ip),ready)
+    def test_review_not_ready(self):
+        ip=m.IPS[0]
+        review={ip:{'status':'REVIEW','pending':False,'domain':False}}
+        ready={ip:{'status':'SYNCED','pending':False,'domain':False}}
+        with patch.object(m,'states',side_effect=[review,ready]),patch.object(m.time,'sleep'):
+            self.assertEqual(m.wait_quiescent(ip),ready)
+    def test_domain_required(self):
+        ip=m.IPS[0]
+        old={ip:{'status':'SYNCED','pending':False,'domain':False}}
+        new={ip:{'status':'SYNCED','pending':False,'domain':True}}
+        with patch.object(m,'states',side_effect=[old,new]),patch.object(m.time,'sleep'):
+            self.assertEqual(m.wait_quiescent(require_domain=True),new)
     def test_patch_source(self):
         root=pathlib.Path(__file__).resolve().parents[2]/'r81-source/reference'
         if not root.is_dir():self.skipTest('private captured source not in public repository')
