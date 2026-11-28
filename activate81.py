@@ -4,6 +4,7 @@ No flowtable attachment here. The perimeter remains closed until verified.
 import json, os, re, sys, time
 from pathlib import Path
 import fresh_install as f
+import coexist81 as co
 
 STATE=f.CONF/'activation.json'
 TIMER='genius-r81-activate.timer'
@@ -49,20 +50,24 @@ def prepare(p,counts):
     f.require(f.MARK.read_text()==CANDIDATE,'ACTIVATION_RESTORE_MARKER')
     f.require(f.active(f.PERIMETER),'ACTIVATION_PERIMETER_INACTIVE')
     f.require((f.CONF/'perimeter.nft').read_text()==f.perimeter_text(p['wan'],True),'ACTIVATION_PERIMETER_FILE')
-    f.new(STATE,json.dumps({'wan':p['wan'],'local':p['local_ipv4'],'gateway':p['wan_gateway'],'counts':counts}))
+    isolated=p.get('coexist',False)
+    if isolated:co.check_namespace(inside=True)
+    f.new(STATE,json.dumps({'wan':p['wan'],'local':p['local_ipv4'],'gateway':p['wan_gateway'],'counts':counts,'coexist':isolated}))
     dest=Path('/opt/genius-r81-recovery')
     f.mkdir(dest)
-    for name in ('activate81.py','fresh_install.py','host_preflight.py','install_gate.py','panel_config.py','private_config.py','render_payload.py'):
+    for name in ('activate81.py','fresh_install.py','host_preflight.py','install_gate.py','panel_config.py','private_config.py','render_payload.py','coexist81.py'):
         f.new(dest/name,(f.HERE/name).read_bytes())
     units=Path('/etc/systemd/system')
-    f.new(units/SERVICE,SERVICE_TEXT,0o644)
+    f.new(units/SERVICE,SERVICE_TEXT+(co.unit_suffix() if isolated else ''),0o644)
     f.new(units/TIMER,TIMER_TEXT,0o644)
     f.cmd('systemctl','daemon-reload')
+    if isolated:co.verify_service_scope(SERVICE,f.cmd)
     # Restore-marked ownership journals have already passed plan and exact
     # byte readback. The base forwarding perimeter is still default-drop.
     f.replace_owned(f.CONF/'fresh-lineage','R81_RESTORED_VERIFIED\n')
     f.replace_owned(f.MARK,WAITING)
-    f.new(f.FORWARD,'net.ipv4.ip_forward=1\n',0o644)
+    if isolated:f.new(f.CONF/'namespace-forward-enabled','1\n')
+    else:f.new(f.FORWARD,'net.ipv4.ip_forward=1\n',0o644)
     f.cmd('sysctl','-w','net.ipv4.ip_forward=1')
     f.start(f.GATE)
     f.start(f.RECOVERY)
@@ -70,6 +75,10 @@ def prepare(p,counts):
     f.start(f.V7_ROUTE)
     f.start(f.V6_ROUTE)
     f.cmd('systemctl','enable','--now',TIMER)
+    if isolated:
+        f.say('R81_COEXIST_FASTTRACK=DISABLED_PENDING_SEPARATE_QUALIFICATION')
+        f.say('R81_NORMAL_ROUTING_ACTIVATION=AUTOMATIC_WAIT_FOR_ALL_RESTORED_ROUTERS')
+        return
     f.new(dest/'fast_controller81.py',(f.HERE/'fast_controller81.py').read_bytes())
     f.mkdir(dest/'fastlab')
     for name in ('qualify.py','echo_lab.py','l2tp_isolated.sh','probe81.py'):
@@ -125,6 +134,7 @@ def tick():
     if mark==ACTIVE:return
     f.require(mark==WAITING,'ACTIVATION_MARKER')
     d=read_obj(STATE);wan=d['wan']
+    if d.get('coexist'):co.check_namespace(inside=True)
     f.require(f.active(f.PERIMETER) and f.active(f.V7_ROUTE) and f.active(f.V6_ROUTE),'ACTIVATION_SERVICE')
     # A crash after the runtime gate opens but before marker commit is
     # recovered by closing the exact own gate, then rechecking live state.

@@ -26,7 +26,7 @@ def prepare_locks():
         st=path.lstat()
         f.require(stat.S_ISREG(st.st_mode) and st.st_uid==u and not st.st_mode&0o077,'BACKUP_LOCK_SHAPE')
 
-def provision(gh,pub,selected,counts,validator):
+def provision(gh,pub,selected,counts,validator,*,coexist=False):
     f.require(f.MARK.read_text()=='CANDIDATE_RESTORED_MANAGEMENT_TEST_PASS\n','BACKUP_RESTORE_MARKER')
     f.require(gh.head(o.DATA)==selected,'BACKUP_SOURCE_ADVANCED')
     prepare_locks()
@@ -55,6 +55,6 @@ def provision(gh,pub,selected,counts,validator):
         p.exclusive_write(known,g.HOST)
         commit,sha,size=g.send(p.encode(rawfiles,public),public,w,g.git_env(key,known),expected_parent=selected)
     src=installer.sources();src[p.PUBLIC]=pub
-    installer.enable_publisher(src)
+    installer.enable_publisher(src,coexist=coexist)
     f.say('R81_TARGET_BACKUP_COMMIT='+commit)
     f.say('R81_TARGET_AUTOMATIC_BACKUP=PASS')

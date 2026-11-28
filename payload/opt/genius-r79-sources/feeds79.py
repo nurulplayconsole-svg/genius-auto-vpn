@@ -7,6 +7,8 @@ import base_feed as base
 import source_config as cfg
 import collector_bridge as bridge
 COLLECTOR_MODE="__R81_COLLECTOR_MODE__"
+COEXIST="__R81_COEXIST__"=="YES"
+COLOCATED_COLLECTOR="https://cdn.geniusapps.store/collector/history.json"
 LIMIT=2*1024*1024
 MAX_AGE=35*60
 CACHE=Path('/var/lib/genius-auto-vpn-r46/r79-cache.json')
@@ -21,9 +23,12 @@ def require(ok,msg):
 def public_ip(ip):
     ip=ipaddress.ip_address(ip)
     return ip.version==4 and ip.is_global and not ip.is_multicast and not ip.is_reserved and ip not in PROTECTED_HOSTS
-def resolve(host,port):
+def resolve(host,port,*,colocated=False):
     a={x[4][0] for x in socket.getaddrinfo(host,port,socket.AF_INET,socket.SOCK_STREAM)}
-    require(a and all(public_ip(ip) for ip in a),'PRIVATE_OR_PROTECTED_ENDPOINT')
+    if colocated:
+        require(COEXIST and host=="cdn.geniusapps.store" and port==443,'COLOCATED_COLLECTOR_SCOPE')
+        require(a and all(public_ip(ip) or ipaddress.ip_address(ip) in PROTECTED_HOSTS for ip in a),'PRIVATE_OR_PROTECTED_ENDPOINT')
+    else:require(a and all(public_ip(ip) for ip in a),'PRIVATE_OR_PROTECTED_ENDPOINT')
     return sorted(a)
 class HTTPSPinned(http.client.HTTPSConnection):
     def __init__(self,host,port,address,timeout):
@@ -36,17 +41,19 @@ class HTTPPinned(http.client.HTTPConnection):
     def __init__(self,host,port,address,timeout):
         super().__init__(host,port,timeout=timeout);self.address=address
     def connect(self):self.sock=socket.create_connection((self.address,self.port),self.timeout)
-def fetch(url):
+def fetch(url,*,native_collector=False):
+    colocated=COEXIST and native_collector and url==COLOCATED_COLLECTOR
     deadline=time.monotonic()+12
     for _ in range(4):
         p=cfg.url_parts(url);port=p.port or (443 if p.scheme=='https' else 80)
-        address=resolve(p.hostname,port)[0]
+        address=(resolve(p.hostname,port,colocated=True) if colocated else resolve(p.hostname,port))[0]
         remaining=deadline-time.monotonic();require(remaining>0,'FETCH_TIMEOUT')
         conn=(HTTPSPinned if p.scheme=='https' else HTTPPinned)(p.hostname,port,address,min(remaining,5))
         try:
             conn.request('GET',(p.path or '/')+('?' + p.query if p.query else ''),headers={'Accept':'application/json, text/plain, text/csv, application/xml, */*;q=0.1','Accept-Encoding':'identity','User-Agent':'GENIUS-Destination-Feed/1','Connection':'close'})
             res=conn.getresponse()
             if res.status in (301,302,303,307,308):
+                require(not colocated,'COLOCATED_COLLECTOR_REDIRECT')
                 dest=urljoin(url,res.getheader('Location',''));require(dest!=url,'REDIRECT_LOOP')
                 require(not (p.scheme=='https' and cfg.url_parts(dest).scheme!='https'),'TLS_DOWNGRADE')
                 url=dest;continue
@@ -225,7 +232,8 @@ def attempt_any(row):
     if key is None:return attempt(row,fetch)
     try:
         # Native schemas use the same public-DNS-pinned TLS transport.
-        return native_result(key,json.loads(fetch(row['url'])),dt.datetime.now(dt.timezone.utc))
+        raw=fetch(row['url'],native_collector=True) if COEXIST and key=='collector' else fetch(row['url'])
+        return native_result(key,json.loads(raw),dt.datetime.now(dt.timezone.utc))
     except Exception as e:
         code=str(e)
         return {'ok':False,'reason':code if re.fullmatch(r'[A-Z][A-Z0-9_]{0,80}',code) else type(e).__name__}

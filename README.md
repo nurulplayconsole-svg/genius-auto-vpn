@@ -272,3 +272,79 @@ live router, source configuration, service, feed, DNS or backup publisher
 is modified or activated. No actual target software installation, account
 creation, panel authentication, tunnel, or firewall is tested. The R81.18
 installer pin is unchanged; new VPS live qualification remains mandatory.
+
+## R81.21 — isolated shared-VPS/coexistence candidate
+
+The previous `--plan` / `--apply` clean-host route is retained. Do not remove the
+existing-Routing-Panel guard or install a duplicate identity on its source.
+The new `install.sh --coexist-plan` first inventories the shared host without
+running apt, changing a firewall, restarting a service, modifying DNS, or
+publishing a backup. Existing **other** VPN interfaces, forwarding and TCP
+80/443/18645 listeners are not in themselves grounds for refusing the shared
+host. If the dedicated namespace is absent the result is a review, not a
+deployment success. Do not bypass it by deleting old project files.
+
+**Scope and required host-specific provisioning:** No generic automatic
+takeover of an existing public listener, firewall, or other VPN is permitted.
+The host owner must provision and verify the following on the actual target
+before `--coexist-apply`. The installer does not do these host changes:
+
+- Ubuntu 24.04/systemd, all required tools/dependencies already present
+  (including python3-cryptography), kernel WireGuard and PPP support.
+- A root-owned **dedicated** `genius-r81` network namespace at
+  `/run/netns/genius-r81`, created and maintained by the active/enabled
+  `genius-r81-netns.service`. It must be empty of other workloads, have only
+  loopback and one dedicated veth WAN, unique private point-to-point addresses,
+  default gateway, no overlapping routing pools, no forwarding initially,
+  and no nftables tables. The host network is not the namespace.
+- Root-owned, non-writable-by-others `/etc/netns/genius-r81/resolv.conf`
+  containing only 1–3 reachable IPv4 nameservers; the directory contains
+  only that file. The host's systemd-resolved loopback stub is not reused.
+- Independently verified single public IPv4; shared-host forward ingress for
+  UDP 1701 and 51826 to this namespace (must not conflict with other local
+  listeners), egress/NAT and return traffic. Do not flush or replace existing
+  firewall chains. Provider ingress and egress must be verified independently.
+- Existing shared public HTTP frontend routes only
+  `bgp.geniusapps.store` ACME HTTP-01 challenge requests to namespace TCP 80.
+  Existing shared public TCP 443 frontend must route this domain via TLS
+  SNI passthrough to namespace TCP 443, prepend PROXY v1 or v2, and originate
+  from the namespace's private WAN gateway. Preserve every other domain,
+  default SNI destination and existing service. The dedicated nginx trusts
+  PROXY only from that gateway so per-client throttling is not collapsed
+  onto the host proxy IP. Hairpin access from the namespace through the
+  public IP is required for the nonce and login checks. No non-BGP frontend
+  configuration is installed or reloaded by R81.21.
+
+The host planner reports reserved port collisions and missing prerequisites,
+not foreign firewall contents or credentials. Once the isolated network
+exists, the existing owner-authorized encrypted restore plan runs inside it.
+The candidate apply installs only Routing Panel files/unit definitions,
+without invoking apt, masking the default nginx/xl2tpd services, writing a
+host forwarding sysctl, reloading shared nginx, enabling global certbot
+renewal or changing other projects. Every Routing Panel service (including
+the periodic backup publisher, routing activation and dedicated certificate
+renewal) is attached to the dedicated persistent network namespace, with
+effective systemd property verification. Privileged network-mutating start/stop/reload commands
+independently check that their execution namespace is not the host, including after reboot.
+The actual long-running panel,
+telemetry, enrollment and L2TP workers must attest their namespace. The WG,
+PPP, nftables, conntrack and forwarding gates therefore remain independently
+scoped. The original global-drop perimeter is confined to the isolated
+network, not installed on the host. FastTrack is disabled until separately
+qualified in this deployment shape.
+
+The native `https://cdn.geniusapps.store/collector/history.json` feed may
+resolve to the same public IP in coexistence mode only, using the original
+TLS-pinned transport and exact native collector schema. The exception does
+not authorize redirects, other URLs, private addresses, or routing the
+public management address as a customer destination. The Collector project
+itself is not modified.
+
+As before: owner authentication, archive consistency, source fenced/offline,
+latest snapshot, new admin, independent backup publication, all enabled feed
+checks, trusted HTTPS, exact fleet sync and real router acceptance are
+mandatory. The additional coexistence isolation and shared-host network
+contract are **candidate code, not yet tested on a real shared VPS**.
+No target VPS or host-side ingress integration has been provided, so a
+read-only audit/review is not a claim that installation is immediately
+possible, and no production-ready result is expected until live qualification.

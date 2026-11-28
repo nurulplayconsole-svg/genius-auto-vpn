@@ -27,6 +27,7 @@ import install_gate as gate
 import panel_config as panel
 import private_config as private
 import render_payload as render
+import coexist81 as co
 
 HERE=Path(__file__).resolve().parent
 ACCOUNT="geniusautovpn5"
@@ -124,10 +125,15 @@ def private_settings(args):
     return config
 
 
-def probe(config, *, plan_only=False):
-    try:public=private.metadata("instance/network-interfaces/0/access-configs/0/external-ip",128).decode().strip()
-    except Exception:public=None
+def probe(config, *, plan_only=False, coexist_public=None):
+    if coexist_public:
+        co.check_namespace(inside=True)
+        public=co.public_ipv4(coexist_public)
+    else:
+        try:public=private.metadata("instance/network-interfaces/0/access-configs/0/external-ip",128).decode().strip()
+        except Exception:public=None
     p=h.probe(observed_public=public,plan_only=plan_only)
+    if coexist_public:p["coexist"]=True
     if plan_only:
         require(p["endpoint_status"]=="PLAN_DNS_DEFERRED" and not p["production_ready"],"PLAN_MODE_REQUIRED")
         # Render/validate the existing feed URL, but do not require or contact
@@ -148,8 +154,9 @@ def probe(config, *, plan_only=False):
     p["collector_mode"]=config.get("collector_mode","https")
     from urllib.parse import urlsplit
     collector_ips={x[4][0] for x in socket.getaddrinfo(urlsplit(p["collector_url"]).hostname,443,socket.AF_INET,socket.SOCK_STREAM)}
-    require(bool(collector_ips) and p["public_ipv4"] not in collector_ips and p["local_ipv4"] not in collector_ips
-            and all(ipaddress.IPv4Address(x).is_global and not ipaddress.IPv4Address(x).is_multicast for x in collector_ips),"COLLECTOR_NOT_INDEPENDENT")
+    colocated=bool(coexist_public and p["collector_url"]==private.DEFAULT_COLLECTOR_URL and p["collector_mode"]=="https")
+    require(bool(collector_ips) and (p["public_ipv4"] not in collector_ips or colocated) and p["local_ipv4"] not in collector_ips
+            and all(ipaddress.IPv4Address(x).is_global and not ipaddress.IPv4Address(x).is_multicast and not ipaddress.IPv4Address(x).is_reserved for x in collector_ips),"COLLECTOR_NOT_INDEPENDENT")
     require(p.get("wan_gateway"),"DEFAULT_GATEWAY_REQUIRED")
     return p
 
@@ -164,18 +171,32 @@ def check_clean(p,manifest):
                   Path("/var/lib/genius-auto-vpn-r55"),Path("/var/lib/genius-auto-vpn-r56"),
                   STATE,Path("/var/lib/genius-r73-telemetry"),Path("/var/lib/genius-r79-sources"),
                   Path("/var/lib/genius-r81-acme"),Path("/etc/letsencrypt/live")/h.DOMAIN,
-                  Path("/opt/genius-r81-recovery"),Path("/opt/genius-r81-github-backup"),
+                  Path("/opt/genius-r81-recovery"),Path("/opt/genius-r81-github-backup"),co.GUARD_DIR,
                   Path("/root/genius-auto-vpn-dr-ssh"),
                   *(Path("/etc/systemd/system")/u for u in ("genius-r81-activate.timer","genius-r81-activate.service","genius-r81-fastpath.service","genius-r81-github-backup.timer","genius-r81-github-backup.service"))})
     roots.update(Path("/"+x) for x in manifest if x.startswith("etc/systemd/"))
     require(not any(os.path.lexists(x) for x in roots),"EXISTING_INSTALLATION")
-    require(not any(active(x) for x in (*UNITS,"nginx.service","xl2tpd.service","ufw.service","firewalld.service")),"EXISTING_SERVICE")
+    isolated=p.get("coexist",False)
+    if isolated:
+        co.check_namespace(inside=True)
+        require(Path("/proc/sys/net/ipv4/ip_forward").read_text().strip()=="0","COEXIST_NAMESPACE_FORWARDING_ALREADY_ENABLED")
+    foreign=() if isolated else ("nginx.service","xl2tpd.service","ufw.service","firewalld.service")
+    require(not any(active(x) for x in (*UNITS,*foreign)),"EXISTING_SERVICE")
+    if isolated:
+        units=Path("/etc/systemd/system")
+        names={Path(x).name for x in manifest if x.startswith("etc/systemd/") and x.endswith((".service",".socket",".timer"))}
+        names.update((PERIMETER,co.CERT_SERVICE,co.CERT_TIMER,"genius-r81-activate.service",
+                      "genius-r81-activate.timer","genius-r81-github-backup.service","genius-r81-github-backup.timer"))
+        for name in names:
+            for directory in (units,Path("/run/systemd/system"),Path("/usr/lib/systemd/system"),Path("/lib/systemd/system")):
+                require(not os.path.lexists(directory/name) and not os.path.lexists(directory/(name+".d")),"COEXIST_UNIT_CONFLICT")
+        require(not any(active(n) for n in names),"COEXIST_UNIT_ACTIVE")
     interfaces=json.loads(cmd("ip","-j","link","show"))
     require(not any(x["ifname"].startswith(("ppp","g-auto-","genius-")) for x in interfaces),"EXISTING_VPN_INTERFACE")
     try:pwd.getpwnam(ACCOUNT)
     except KeyError:pass
     else:raise Review("EXISTING_SERVICE_ACCOUNT")
-    require(not Path("/usr/sbin/policy-rc.d").exists(),"EXISTING_PACKAGE_POLICY")
+    if not isolated:require(not Path("/usr/sbin/policy-rc.d").exists(),"EXISTING_PACKAGE_POLICY")
     # Never take over a hosting firewall or existing application stack.
     if shutil.which("nft"):
         require(not json.loads(cmd("nft","-j","list","tables"))["nftables"][1:],"EXISTING_FIREWALL")
@@ -221,6 +242,13 @@ def perimeter_text(wan,management_only=False):
 """
 
 
+def namespace_unit(unit):
+    # Exclusive new drop-ins. Existing service configuration is never replaced.
+    d=Path("/etc/systemd/system")/(unit+".d")
+    if not d.exists():mkdir(d,0o755)
+    require(d.is_dir() and not d.is_symlink(),"COEXIST_UNIT_DIRECTORY")
+    new(d/"81-coexist.conf",co.unit_suffix(),0o644)
+
 def install_perimeter(p,management_only=False):
     new(CONF/"perimeter.nft",perimeter_text(p["wan"],management_only))
     unit="""[Unit]
@@ -237,7 +265,13 @@ ExecStop=/usr/sbin/nft delete table inet genius_r81_perimeter
 [Install]
 WantedBy=multi-user.target
 """
-    new("/etc/systemd/system/"+PERIMETER,unit,0o644)
+    new("/etc/systemd/system/"+PERIMETER,co.guard_execs(unit) if p.get("coexist") else unit,0o644)
+    if p.get("coexist"):
+        namespace_unit(PERIMETER)
+        # Restore only the namespace-specific sysctl after a reboot. Never
+        # write a host sysctl.d file in shared mode.
+        new("/etc/systemd/system/"+PERIMETER+".d/82-forward.conf",
+            co.guard_execs("[Service]\nExecStartPost=/bin/sh -c 'if test -f /etc/genius-r81/namespace-forward-enabled; then /usr/sbin/sysctl -w net.ipv4.ip_forward=1; fi'\n"),0o644)
     for u in (WG,V6,HTTPS):
         d=Path("/etc/systemd/system/"+u+".d")
         if not d.exists():mkdir(d,0o755)
@@ -250,7 +284,7 @@ def python_at(path,code,*args,data=None,service=False):
     return cmd(*command,data=data,cwd=path,timeout=30)
 
 
-def copy_runtime(stage):
+def copy_runtime(stage,coexist=False):
     # No replacement of an existing destination file.
     private_dirs={"genius-auto-vpn-r8","genius-auto-vpn-r46","genius-l2tp-r70"}
     for src in sorted((stage/"opt").iterdir()):
@@ -259,11 +293,20 @@ def copy_runtime(stage):
         for f in sorted(src.iterdir()):
             require(f.is_file() and not f.is_symlink(),"RUNTIME_SHAPE")
             new(dest/f.name,f.read_bytes(),0o700 if f.name=="runtime.sh" else 0o644)
+    if coexist:
+        mkdir(co.GUARD_DIR,0o755)
+        new(co.GUARD_EXEC,(HERE/"namespace_exec.py").read_bytes(),0o644)
     for src in sorted((stage/"etc/systemd/system").rglob("*")):
         if src.is_file():
             dest=Path("/etc/systemd/system")/src.relative_to(stage/"etc/systemd/system")
             if not dest.parent.exists():mkdir(dest.parent,0o755)
-            new(dest,src.read_bytes(),0o644)
+            raw=src.read_bytes()
+            service=src.name if src.name.endswith(".service") else src.parent.name.removesuffix(".d")
+            if coexist and service in co.MUTATING_SERVICES:raw=co.guard_execs(raw.decode()).encode()
+            new(dest,raw,0o644)
+    if coexist:
+        for src in sorted((stage/"etc/systemd/system").glob("*.service")):
+            namespace_unit(src.name)
 
 
 def seed_state(owner,password):
@@ -322,22 +365,49 @@ def initial_policy():
 
 def configure_tls(token,p):
     mkdir("/var/lib/genius-r81-acme",0o755)
-    new(WEB/"nginx.conf",panel.nginx_text())
+    isolated=p.get("coexist",False)
+    cert_path=co.CERT if isolated else panel.CERT
+    extra=co.certbot_dirs() if isolated else []
+    if isolated:mkdir(co.CERTROOT)
+    tls_options={"cert_path":cert_path,**({"proxy_gateway":p["wan_gateway"]} if isolated else {})}
+    new(WEB/"nginx.conf",panel.nginx_text(cert_path=cert_path))
     start(HTTPS)
     # Do not use fake email or silently accept a self-signed certificate.
-    cmd(*panel.certbot_args(staging=True),timeout=240)
-    cmd(*panel.certbot_args(),timeout=240)
-    cert=Path(panel.CERT)/"fullchain.pem"
+    cmd(*panel.certbot_args(staging=True),*extra,timeout=240)
+    cmd(*panel.certbot_args(),*extra,timeout=240)
+    cert=Path(cert_path)/"fullchain.pem"
     cmd("openssl","x509","-in",str(cert),"-noout","-checkhost",h.DOMAIN)
     cmd("openssl","x509","-in",str(cert),"-noout","-checkend","604800")
-    replace_owned(WEB/"nginx.conf",panel.nginx_text(token,True))
-    cmd("/usr/sbin/nginx","-e","stderr","-p",str(WEB)+"/","-t","-c",str(WEB/"nginx.conf"))
-    cmd("systemctl","reload",HTTPS)
-    hooks=Path("/etc/letsencrypt/renewal-hooks/deploy")
+    def install_nginx(text):
+        replace_owned(WEB/"nginx.conf",text)
+        cmd("/usr/sbin/nginx","-e","stderr","-p",str(WEB)+"/","-t","-c",str(WEB/"nginx.conf"))
+        cmd("systemctl","reload",HTTPS)
+    if isolated:
+        # Test the actual public-IP/SNI route (hairpin required) against a
+        # short-lived nonce, not an unrelated login page on the shared IP.
+        nonce=secrets.token_hex(32)
+        try:
+            install_nginx(panel.nginx_text(token,True,probe_token=nonce,**tls_options))
+            out=cmd("curl","--noproxy","*","--fail","--silent","--show-error","--max-time","15",
+                "--resolve",f"{h.DOMAIN}:443:{p['public_ipv4']}","https://"+h.DOMAIN+"/r81-coexist-probe-"+nonce)
+            require(out==nonce.encode(),"COEXIST_PUBLIC_SNI_ROUTE_UNVERIFIED")
+        finally:install_nginx(panel.nginx_text(token,True,**tls_options))
+        say("R81_COEXIST_PUBLIC_SNI_HAIRPIN=PASS")
+    else:install_nginx(panel.nginx_text(token,True,**tls_options))
+    hooks=(co.CERTROOT if isolated else Path("/etc/letsencrypt"))/"renewal-hooks/deploy"
     hooks.mkdir(mode=0o755,parents=True,exist_ok=True)
-    new(hooks/"genius-r81-nginx",panel.renewal_hook(),0o755)
-    cmd("systemctl","enable","--now","certbot.timer")
-    require(active("certbot.timer"),"CERTBOT_TIMER_INACTIVE")
+    new(hooks/"genius-r81-nginx",panel.renewal_hook(cert_path=cert_path),0o755)
+    if isolated:
+        units=Path("/etc/systemd/system")
+        new(units/co.CERT_SERVICE,"[Unit]\nDescription=GENIUS R81 isolated certificate renewal\n[Service]\nType=oneshot\nExecStart=/usr/bin/certbot renew --quiet "+" ".join(extra)+"\n"+co.unit_suffix(),0o644)
+        new(units/co.CERT_TIMER,"[Unit]\nDescription=GENIUS R81 isolated renewal timer\n[Timer]\nOnCalendar=*-*-* 00,12:00:00\nRandomizedDelaySec=1800\nPersistent=true\n[Install]\nWantedBy=timers.target\n",0o644)
+        cmd("systemctl","daemon-reload")
+        co.verify_service_scope(co.CERT_SERVICE,cmd)
+        start(co.CERT_TIMER)
+        cmd("systemctl","enable",co.CERT_TIMER)
+    else:
+        cmd("systemctl","enable","--now","certbot.timer")
+        require(active("certbot.timer"),"CERTBOT_TIMER_INACTIVE")
     say("R81_TRUSTED_TLS=PASS")
 
 
@@ -361,8 +431,10 @@ def verify_empty(p):
     say("R81_EMPTY_FLEET_AND_PANEL=PASS")
 
 
-def rollback(previous):
-    # Fresh host only. Disable traffic first; never delete unknown live tables,
+def rollback(previous,coexist=False):
+    # In coexist mode this executes only inside the isolated network namespace.
+    if coexist:co.check_namespace(inside=True)
+    # Disable traffic first; never delete unknown live tables,
     # touch foreign services, or undo unrelated package changes.
     try:cmd("sysctl","-w","net.ipv4.ip_forward=0")
     except Exception:pass
@@ -370,7 +442,7 @@ def rollback(previous):
         try:cmd("systemctl","disable","--now",u,timeout=100)
         except Exception:pass
     try:
-        if FORWARD.exists() and FORWARD.read_text()=="net.ipv4.ip_forward=1\n":FORWARD.unlink()
+        if not coexist and FORWARD.exists() and FORWARD.read_text()=="net.ipv4.ip_forward=1\n":FORWARD.unlink()
         cmd("sysctl","-w","net.ipv4.ip_forward="+previous)
     except Exception:pass
     if MARK.exists():replace_owned(MARK,"REVIEW_DO_NOT_RERUN\n")
@@ -407,14 +479,26 @@ def verify_restored_management(p,files):
     chains=[x["chain"] for x in objects if "chain" in x]
     require(len(chains)==1 and chains[0]["policy"]=="drop"
             and not any("rule" in x for x in objects),"RESTORE_PERIMETER_CLOSED")
+    check_ip=p["public_ipv4"] if p.get("coexist") else p["local_ipv4"]
     out=cmd("curl","--noproxy","*","--fail","--silent","--show-error","--max-time","10",
-        "--resolve",f"{h.DOMAIN}:443:{p['local_ipv4']}","https://"+h.DOMAIN+"/login")
+        "--resolve",f"{h.DOMAIN}:443:{check_ip}","https://"+h.DOMAIN+"/login")
     require(b"password" in out.lower(),"PANEL_LOGIN_PAGE")
+    if p.get("coexist"):
+        co.check_namespace(inside=True)
+        for unit in (V6,BROKER,BACK,HTTPS,TELEMETRY):
+            pid=int(cmd("systemctl","show",unit,"-p","MainPID","--value").strip())
+            require(pid>0 and co.identity(Path(f"/proc/{pid}/ns/net"))==co.identity(co.NETNS),
+                    "COEXIST_WORKER_NAMESPACE_NOT_ATTESTED")
+        say("R81_COEXIST_WORKER_NAMESPACE=PASS")
     say("R81_RESTORED_MANAGEMENT_COUNTS="+json.dumps(counts,sort_keys=True))
 
 
 def apply(p,stage,owner,password,restore_files=None):
     restoring=restore_files is not None
+    isolated=p.get("coexist",False)
+    if isolated:
+        co.check_namespace(inside=True)
+        require(restoring,"COEXIST_RESTORE_REQUIRED")
     if restoring:
         import restore_materialize as materialize
         import restore_state as restore
@@ -425,10 +509,15 @@ def apply(p,stage,owner,password,restore_files=None):
     old_umask=os.umask(0o077)
     mkdir(CONF);new(MARK,materialize.MARK_VALUE if restoring else "INSTALLING_TEST\n")
     try:
-        apt()
+        if not isolated:apt()
+        else:say("R81_SHARED_HOST_PACKAGES_UNCHANGED")
         require(not json.loads(cmd("nft","-j","list","tables"))["nftables"][1:],"EXISTING_FIREWALL_AFTER_APT")
-        copy_runtime(stage);install_perimeter(p,management_only=restoring)
+        copy_runtime(stage,coexist=isolated);install_perimeter(p,management_only=restoring)
         cmd("systemctl","daemon-reload")
+        if isolated:
+            for service in sorted((stage/"etc/systemd/system").glob("*.service")):
+                co.verify_service_scope(service.name,cmd)
+            co.verify_service_scope(PERIMETER,cmd)
         start(PERIMETER)
         if not restoring:
             cmd("sysctl","-w","net.ipv4.ip_forward=1")
@@ -469,7 +558,7 @@ def apply(p,stage,owner,password,restore_files=None):
         say("FASTTRACK=NORMAL_MODE_UNTIL_KERNEL_QUALIFIED")
         say("OLD_REGISTRATIONS=NOT_RESTORED")
     except BaseException:
-        rollback(previous)
+        rollback(previous,coexist=isolated)
         raise
     finally:os.umask(old_umask)
 

@@ -94,20 +94,27 @@ def install(directory):
     src[p.PUBLIC]=p.public_pem(p.load_public(public))
     enable_publisher(src)
 
-def enable_publisher(src):
+def enable_publisher(src, *, coexist=False):
     service=UNITS/(NAME+'.service')
     timer=UNITS/(NAME+'.timer')
     for path in (DEST,service,timer):
         need(not os.path.lexists(path),'EXISTING_INSTALLATION')
+    if coexist:
+        import coexist81 as co
+        co.check_namespace(inside=True)
+        service_text=SERVICE+co.unit_suffix()
+    else:service_text=SERVICE
     created=[]; made_dir=False; enabled=False
     try:
         DEST.mkdir(mode=0o700); made_dir=True
         for n,raw in src.items():
             write(DEST/n,raw,0o600); created.append(DEST/n)
-        for path,raw in ((service,SERVICE),(timer,TIMER)):
+        for path,raw in ((service,service_text),(timer,TIMER)):
             write(path,raw.encode(),0o644); created.append(path)
         run('systemd-analyze','verify',str(service),str(timer))
         run('systemctl','daemon-reload')
+        if coexist:
+            co.verify_service_scope(NAME+'.service',lambda *a:subprocess.check_output(a,timeout=15))
         enabled=True
         run('systemctl','enable','--now',NAME+'.timer')
         run('systemctl','is-active','--quiet',NAME+'.timer')

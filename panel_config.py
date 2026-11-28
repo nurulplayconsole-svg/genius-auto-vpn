@@ -5,6 +5,7 @@ the issued certificate is validated, and nginx -t passes. The orchestrator
 must perform those checks; the functions here only render text.
 """
 import getpass
+import ipaddress
 import os
 import re
 import secrets
@@ -52,7 +53,13 @@ def new_proxy_token():
     return secrets.token_hex(32)
 
 
-def nginx_text(token=None, tls=False):
+def nginx_text(token=None, tls=False, *, cert_path=CERT, probe_token=None, proxy_gateway=None):
+    if proxy_gateway is not None:
+        gateway=ipaddress.IPv4Address(proxy_gateway)
+        if not tls or gateway.is_global or gateway.is_loopback or gateway.is_link_local or gateway.is_multicast or gateway.is_unspecified:
+            raise ValueError("INVALID_COEXIST_PROXY_GATEWAY")
+    if probe_token is not None and (not tls or not re.fullmatch(r"[0-9a-f]{64}",probe_token)):
+        raise ValueError("INVALID_COEXIST_PROBE")
     if tls and (not isinstance(token, str) or re.fullmatch(r"[0-9a-f]{64}", token) is None):
         raise ValueError("INVALID_PROXY_CREDENTIAL")
     # A bootstrap listener serves only ACME proof files; never credentials or
@@ -93,7 +100,8 @@ http {
 """
     if tls:
         result += """  server {
-    listen 443 ssl default_server;
+    listen 443 ssl PROXY_VALUE default_server;
+    REALIP_VALUE
     server_name DOMAIN_VALUE;
     if ($http_host != DOMAIN_VALUE) { return 444; }
     ssl_certificate CERT_VALUE/fullchain.pem;
@@ -102,6 +110,7 @@ http {
     ssl_session_tickets off;
     limit_conn perip 5;
     limit_req zone=rate burst=15 nodelay;
+    PROBE_VALUE
     location / {
       proxy_pass http://127.0.0.1:18645;
       proxy_set_header Host DOMAIN_VALUE;
@@ -112,8 +121,11 @@ http {
     }
   }
 """
-    return (result.replace("DOMAIN_VALUE", DOMAIN).replace("WEBROOT_VALUE", WEBROOT)
-            .replace("OTHER_VALUE", other).replace("CERT_VALUE", CERT)
+    probe='location = /r81-coexist-probe-'+probe_token+' { default_type text/plain; return 200 "'+probe_token+'"; }' if probe_token else ""
+    result=result.replace("PROXY_VALUE ", "proxy_protocol " if proxy_gateway else "").replace(
+        "REALIP_VALUE",f"set_real_ip_from {gateway}; real_ip_header proxy_protocol;" if proxy_gateway else "")
+    return (result.replace("PROBE_VALUE",probe).replace("DOMAIN_VALUE", DOMAIN).replace("WEBROOT_VALUE", WEBROOT)
+            .replace("OTHER_VALUE", other).replace("CERT_VALUE", cert_path)
             .replace("TOKEN_VALUE", token or "") + "}\n")
 
 
@@ -128,11 +140,11 @@ def certbot_args(staging=False):
     return args
 
 
-def renewal_hook():
+def renewal_hook(*, cert_path=CERT):
     """Only reload this unit, after validating its own dedicated configuration."""
     return """#!/bin/sh
 set -eu
 [ "${RENEWED_LINEAGE:-}" = "CERT_VALUE" ] || exit 0
 /usr/sbin/nginx -e stderr -p /etc/genius-auto-vpn-r5-admin/ -t -c /etc/genius-auto-vpn-r5-admin/nginx.conf
 /usr/bin/systemctl reload UNIT_VALUE
-""".replace("CERT_VALUE", CERT).replace("UNIT_VALUE", UNIT)
+""".replace("CERT_VALUE", cert_path).replace("UNIT_VALUE", UNIT)

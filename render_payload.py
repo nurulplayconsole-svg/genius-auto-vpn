@@ -20,6 +20,7 @@ MARKERS = {
     "__R81_COLLECTOR_URL__": "collector_url",
     "__R81_COLLECTOR_MODE__": "collector_mode",
     "__R81_OWNER__": "owner",
+    "__R81_COEXIST__": "coexist_marker",
 }
 
 
@@ -53,6 +54,8 @@ def validate_settings(settings):
     d["wan_gateway"]=str(ipv4(d["wan_gateway"]))
     if not NAME.fullmatch(d.get("owner","")):
         raise ValueError("ADMIN_USERNAME")
+    if type(d.get("coexist",False)) is not bool:raise ValueError("COEXIST_MODE")
+    d["coexist_marker"]="YES" if d.get("coexist") else "NO"
     d["collector_url"]=collector_url(d["collector_url"],str(public))
     d["collector_mode"]=d.get("collector_mode","https")
     if d["collector_mode"] not in ("https","gcs-private-relay"):
