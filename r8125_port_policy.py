@@ -9,7 +9,11 @@ layers atomically; the output here is deliberately inert.
 import ipaddress as ip
 import json
 
-PORTS = (3478, 4244, 5222, 5223, 5228, 5242, 27526, 34784, 45395, 50318, 59234)
+PORTS = (
+    587, 1883, 2197, 3478, 3479, 3480, 3482, 3484, 4244, 5222,
+    5223, 5228, 5229, 5230, 5242, 5349, 7777, 8080, 8199, 8222,
+    8443, 27526, 34784, 40003, 40012, 45395, 50318, 59234,
+)
 PROTOCOLS = ('tcp', 'udp')
 PROTECTED = tuple(map(ip.IPv4Network, (
     '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',

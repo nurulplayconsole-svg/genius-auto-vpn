@@ -8,13 +8,14 @@ class PortPolicyTest(unittest.TestCase):
         return p.selected(proto,dest,port,**opt)
 
     def test_exact_ports_both_protocols_and_unknown_destinations(self):
-        self.assertEqual(set(p.PORTS), {3478,34784,45395,50318,59234,5222,4244,5223,5228,5242,27526})
+        self.assertEqual(p.PORTS, (587,1883,2197,3478,3479,3480,3482,3484,4244,5222,5223,5228,5229,5230,5242,5349,7777,8080,8199,8222,8443,27526,34784,40003,40012,45395,50318,59234))
+        self.assertEqual(len(p.PORTS),len(set(p.PORTS)))
         for proto in p.PROTOCOLS:
             for dst in ('8.8.8.8','1.1.1.1','208.67.222.222'):
                 for port in p.PORTS:
                     self.assertTrue(self.select(proto,dst,port))
-        for port in range(65536):
-            self.assertEqual(self.select(port=port),port in p.PORTS)
+            for port in range(65536):
+                self.assertEqual(self.select(proto,port=port),port in p.PORTS)
     def test_feed_additive(self):
         for proto in p.PROTOCOLS:
             self.assertTrue(self.select(proto,port=443,feed=['8.8.8.0/24']))
