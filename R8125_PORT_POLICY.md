@@ -123,3 +123,20 @@ Any active unproven interface is still refused, with sanitized type, state,
 and L3/bridge counts in the review output. No addresses, interface names,
 credentials, or live traffic are reported. The scope is read-only; no
 production activation or successful final live result is asserted.
+
+
+### R81.25F — protect legacy foreign WireGuard ingress
+
+R81.25E restored planning for 3/4 v7 routers. The remaining legacy
+LAN-list member is an enabled, running, unbridged `wg` interface with
+one configured L3 address and no static subnet. Do not infer an ordinary
+LAN from a foreign VPN interface. Exclude that legacy non-managed WG
+member from the new port-only ingress selectors, while retaining its local
+networks and foreign specific routes in destination protection. Do not
+edit that interface, its peers, membership, routes, or existing prefix
+routing. A legacy foreign WG with a static subnet or an explicit journal
+scope still requires review; the managed VPN, WAN overlap, a bridge slave
+with unresolved scope, or no remaining proven LAN source is never accepted
+by this exception. Report the number of excluded foreign WG members.
+This is LAN-only qualification, not a change to existing remote tunnel
+traffic. No production mutation; previous v6 and packet passes retained.

@@ -102,6 +102,7 @@ def scopes_v7(rows,topo,scope,diagnostics=None):
                         'protected_unresolved_addresses':0,
                         'actual_interface_address_mappings':0,
                         'skipped_down_interfaces':0,'skipped_loopback_interfaces':0,
+                        'skipped_foreign_wireguard_interfaces':0,
                         'orphan_topology_references':0})
     def orphan(ref):
         return complete and isinstance(ref,str) and bool(re.fullmatch(r'\*[0-9A-Fa-f]+',ref)) and resolve_ref(ref,ifaces,ids) is None
@@ -220,6 +221,17 @@ def scopes_v7(rows,topo,scope,diagnostics=None):
             continue
         if legacy and r.get('type')=='loopback' and dev not in bridge:
             diagnostics['skipped_loopback_interfaces']+=1
+            continue
+        # A legacy LAN list can also include an unrelated WG tunnel for
+        # INPUT/management access. Do not extend the new port-only policy
+        # to that tunnel: its inner source addresses are not ordinary LAN
+        # clients. Preserve its configured addresses and specific routes as
+        # destination exclusions. The owned VPN and any WAN overlap are
+        # still rejected above; an explicit scope remains strictly proven.
+        # A static routed subnet on a foreign WG is not silently excluded:
+        # that scope requires a deliberate policy decision.
+        if legacy and r.get('type')=='wg' and dev not in bridge and not staticnets.get(dev):
+            diagnostics['skipped_foreign_wireguard_interfaces']+=1
             continue
         safe_selector(dev)
         typ=r.get('type','')

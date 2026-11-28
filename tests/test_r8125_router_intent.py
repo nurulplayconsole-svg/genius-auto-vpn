@@ -182,6 +182,45 @@ class RouterIntentTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'V7_LAN_INTERFACE_REVIEW'):
             r.scopes_v7(rows,bad,{'list':'LAN'},info)
         self.assertEqual(info['scope_blocked']['type'],'pppoe-in')
+    def test_legacy_foreign_wireguard_is_not_new_lan_ingress(self):
+        rows={'LIST':[{'list':'LAN','interface':x} for x in ('bridge','remote-wg')]+[{'list':'WAN','interface':'ether1'}],
+              'ADDR':[{'address':'192.168.1.1/24','interface':'bridge','dynamic':'false'},
+                      {'address':'100.64.2.2/24','interface':'ether1','dynamic':'true'},
+                      {'address':'10.20.30.1/32','interface':'remote-wg','dynamic':'false'}],
+              'ROUTE':[{'dst-address':'0.0.0.0/0','active':'true','routing-table':'main',
+                        'gateway':'100.64.2.1','immediate-gw':'100.64.2.1%ether1'},
+                       {'dst-address':'9.9.9.0/24','gateway':'remote-wg'}]}
+        topo={'R67_IF':[{'name':n,'running':'true','type':t} for n,t in
+                        [('bridge','bridge'),('ether1','ether'),('remote-wg','wg')]],
+              'R67_VRF':[{'name':'main','interfaces':'all'}],
+              'R67_BRIDGE':[],'R67_DHCPC':[{'interface':'ether1'}]}
+        info={}
+        self.assertEqual(r.scopes_v7(rows,topo,{'list':'LAN'},info),(('bridge','192.168.1.0/24'),))
+        self.assertEqual(info['skipped_foreign_wireguard_interfaces'],1)
+        protected=r.foreign_exclusions(rows['ROUTE'],set(),rows['ADDR'])
+        self.assertIn('10.20.30.1/32',protected)
+        self.assertIn('9.9.9.0/24',protected)
+        draft=r.intent(7,'a'*64,'10.253.246.2','34.2.142.71',(('bridge','192.168.1.0/24'),),protected)
+        self.assertTrue(all(f['in-interface']=='bridge' for k,f in draft['resources'] if k=='MANGLE'))
+        self.assertTrue(all(not ipaddress.IPv4Address('9.9.9.1') in ipaddress.IPv4Network(n) for n in draft['timed_static_admission_prefixes']))
+        with self.assertRaisesRegex(ValueError,'V7_LAN_INTERFACE_REVIEW'):
+            r.scopes_v7(rows,topo,{'interfaces':['remote-wg']})
+        bad=deepcopy(rows);bad['ADDR'][-1]['address']='10.20.30.1/24'
+        with self.assertRaisesRegex(ValueError,'V7_LAN_INTERFACE_REVIEW'):
+            r.scopes_v7(bad,topo,{'list':'LAN'})
+        bad=deepcopy(rows);bad['LIST']=[x for x in bad['LIST'] if x['interface']!='bridge']
+        with self.assertRaisesRegex(ValueError,'V7_SCOPE_LIMIT'):
+            r.scopes_v7(bad,topo,{'list':'LAN'})
+        bad=deepcopy(rows);bad['LIST'].append({'list':'WAN','interface':'remote-wg'})
+        with self.assertRaisesRegex(ValueError,'V7_LAN_WAN_OVERLAP'):
+            r.scopes_v7(bad,topo,{'list':'LAN'})
+        bad=deepcopy(rows);btopo=deepcopy(topo)
+        for a in bad['ADDR']+bad['LIST']:
+            if a['interface']=='remote-wg':a['interface']=r.WG
+        btopo['R67_IF'][-1]['name']=r.WG
+        with self.assertRaisesRegex(ValueError,'V7_LAN_WAN_OVERLAP'):
+            r.scopes_v7(bad,btopo,{'list':'LAN'})
+
     def test_write_rejected(self):
         with self.assertRaisesRegex(ValueError,'READ_ONLY_API_WRITE_REFUSED'):
             s.forbid_write(['/ip/route/add'])

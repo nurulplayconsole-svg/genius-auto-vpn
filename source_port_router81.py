@@ -224,16 +224,17 @@ def main():
         if version==7:
             for key in ('resolved_id_members','orphan_id_members','skipped_inactive_members','literal_comma_members',
                         'protected_unresolved_addresses','actual_interface_address_mappings',
-                        'skipped_down_interfaces','skipped_loopback_interfaces','orphan_topology_references'):
+                        'skipped_down_interfaces','skipped_loopback_interfaces','orphan_topology_references',
+                        'skipped_foreign_wireguard_interfaces'):
                 report[key]=sum(r.get(key,0) for r in ready)
             report['review_details']=[{'reason':r['reason'],**({'scope_blocked':r['scope_blocked']} if 'scope_blocked' in r else {})}
                                       for r in items if r.get('ready') is not True]
         print('R81_25B_V'+str(version)+'_LIVE_ROUTER_PLAN='+json.dumps(report,sort_keys=True),flush=True)
     print('ROUTER_CONFIGURATION_WRITES=0\nPRODUCTION_FIREWALL_WRITES=0\nPRODUCTION_SERVICE_RESTARTS=0',flush=True)
     if v7_only:
-        print('R81_25E_V6_LIVE_ROUTER_PLAN=NOT_REPEATED_PREVIOUS_PASS_REQUIRED',flush=True)
+        print('R81_25F_V6_LIVE_ROUTER_PLAN=NOT_REPEATED_PREVIOUS_PASS_REQUIRED',flush=True)
     need(len(seven)==len(v7) and (v7_only or len(six)==len(v6)) and all(x.get('ready') is True for x in seven+six),'ROUTER_TOPOLOGY_REVIEW')
-    print('RESULT=R81_25E_V7_ROUTER_INTENT_PASS' if v7_only else 'RESULT=R81_25B_LIVE_ROUTER_INTENT_PASS',flush=True)
+    print('RESULT=R81_25F_V7_ROUTER_INTENT_PASS' if v7_only else 'RESULT=R81_25B_LIVE_ROUTER_INTENT_PASS',flush=True)
 
 if __name__=='__main__':
     try:main()
