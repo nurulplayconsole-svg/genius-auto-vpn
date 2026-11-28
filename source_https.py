@@ -9,6 +9,7 @@ protocol and the original source address. Old panel 18644 remains unchanged.
 import argparse
 import fcntl
 import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
@@ -368,6 +369,20 @@ def live_canary(conf):
                 except subprocess.TimeoutExpired:proc.kill();proc.wait()
                 t.join(2)
 
+def nginx_proxy_token(conf, expected):
+    """Compare exactly one literal header. Accept nginx quoting/whitespace,
+    not variables, includes, escapes, multiple assignments or unknown text."""
+    lines=[line for line in conf.splitlines()
+           if re.search(r"(?i)\bproxy_set_header[ \t]+X-Genius-Proxy\b",line)]
+    need(len(lines)==1,"PROXY_TOKEN_DIRECTIVE_COUNT")
+    m=re.fullmatch(r"[ \t]*proxy_set_header[ \t]+X-Genius-Proxy[ \t]+(?:" 
+                   r'([A-Za-z0-9_-]{32,128})|"([A-Za-z0-9_-]{32,128})"|'
+                   r"'([A-Za-z0-9_-]{32,128})')[ \t]*;[ \t]*",lines[0])
+    need(m is not None,"PROXY_TOKEN_DIRECTIVE_SHAPE")
+    value=next(x for x in m.groups() if x is not None)
+    need(hmac.compare_digest(value,expected),"PROXY_TOKEN_VALUE_MISMATCH")
+    return value
+
 def preflight():
     need(os.geteuid()==0,"ROOT_REQUIRED")
     for p,v in ORIG.items():need(root_regular(p) and sha(p.read_bytes())==v,"BASELINE_"+p.name)
@@ -381,7 +396,8 @@ def preflight():
     need(root_regular(TOKEN),"PROXY_TOKEN_FILE")
     token=TOKEN.read_text().strip()
     need(re.fullmatch(r"[a-zA-Z0-9_-]{32,128}",token) is not None,"PROXY_TOKEN_SHAPE")
-    need("proxy_set_header X-Genius-Proxy "+token+";" in OLD_NGINX.read_text(),"PROXY_TOKEN_MISMATCH")
+    nginx_proxy_token(OLD_NGINX.read_text(),token)
+    say("R81_17_PROXY_TOKEN_LITERAL_MATCH=PASS")
     need(Path(BIN).is_file() and Path(CERTBOT).exists(),"TOOL_MISSING")
     need({x[4][0] for x in socket.getaddrinfo(DOMAIN,443,socket.AF_INET,socket.SOCK_STREAM)}=={PUBLIC},"DNS_MISMATCH")
     cert_check();health();before=protected()
