@@ -33,3 +33,17 @@ Before a production release:
 
 Local reference tests: `python3 -B -m unittest discover -s tests -p 'test_r8125_port_policy.py'`.
 Source read-only preflight: `python3 -B source_port_preflight81.py`.
+
+## Candidate host gate packet qualification
+
+`r8125_port_gate.py` emits a same-table candidate with a separate port-only
+conntrack mark, exact port set, protected network exclusions and separate
+timed readiness. The existing IPv4 prefix and flowtable paths are unchanged.
+`r8125_port_lab.py` loads the rendered original guards in fresh WireGuard and
+L2TP namespaces, applies the candidate only there, and probes each selected
+port over TCP/UDP to two isolated non-feed destinations. It verifies exclusion
+from existing flowtable acceleration, unselected ports, protected destinations,
+existing feed 8080 preservation, lease expiry, existing and new flow
+revocation, and management access. No live router or firewall is mutated.
+The host gate is **not yet integrated into the production ownership lifecycle**;
+a lab PASS does not prove live RouterOS compatibility or activate the feature.
