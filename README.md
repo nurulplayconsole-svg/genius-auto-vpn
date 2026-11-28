@@ -478,3 +478,54 @@ readback. Actual public access, target fleet and target kernel are not
 accepted until tested on the real target. Coexistence FastTrack remains
 disabled pending target qualification. This release does not modify the
 old source or any other project.
+
+### R81.24 — one-session automatic shared network (bounded target candidate)
+
+`install.sh --coexist-auto` is the new single installation entry point.
+If an empty owner-provisioned persistent namespace already exists, it uses
+the original coexistence checks. Otherwise, it can provision a shared-host
+network itself on an eligible Ubuntu 24.04/systemd target. The bootstrap
+requires curl, git, Python 3, iproute2 and ss. The target public IPv4 must
+be independently established and the BGP A record must already point
+there. The owner must permit the exact provider ingress ports and confirm
+source fencing before recovery, GitHub authentication and admin setup.
+These external account and cutover operations are never silently attempted.
+
+The automatic path is deliberately bounded: only unclaimed TCP 80, 443,
+18644 and UDP 1701, 51826; no pre-existing nftables tables, legacy rules,
+non-default policy routes, VPN-pool overlap, Docker/network firewall
+owner or conflicting units. If host forwarding is initially off, the
+WAN and loopback must be its only interfaces. The installer requests
+explicit authorization before setup. Missing application dependencies
+can be installed only on a clean/simple host with base system listeners,
+using an install-only apt simulation and service-start suppression. It
+will not upgrade/remove packages or disable pre-existing default services.
+If those constraints are not met, use the owner-provisioned coexistence
+path after tailored review. In particular, an occupied unrelated port
+80/443 is NOT automatically replaced or reloaded.
+
+For an eligible target the installer picks an unused private /30 veth
+subnet, creates root-owned resolver files (public IPv4 resolvers 1.1.1.1
+and 8.8.8.8), creates the persistent `genius-r81-netns.service`, installs
+scoped own NAT and interface-only filter tables, and enables host IPv4
+forwarding if authorized. No generic host drop policy, existing firewall
+flush, global nginx config change or other project restart. The namespace
+is initially forwarding-disabled; its own restore activation marker is
+required to re-enable it on reboot. The host frontend is a separate
+`genius-r81-shared-front.service` with explicit WAN/gateway binds, exact
+BGP SNI and PROXY protocol, HTTP/ACME forwarding, and a raw TCP 18644
+hairpin/NAT path. Unknown SNI is refused. Future compatible frontend
+routes may be added by the host owner in the dedicated include directories
+after review (each TLS upstream must speak PROXY protocol); other projects
+are not installed or reconfigured by this installer.
+
+Before restoring credentials, the installer checks actual isolated
+GitHub HTTPS egress, real synthetic HTTP/SNI TLS+PROXY and certificate-
+pinned direct-IP hairpin on the target, plus enabled systemd units. The
+synthetic service and keys are disposable, and no router credentials
+are used. Failure removes only the newly created owned network objects
+when ownership can be proved; newly installed packages may remain.
+Provider-side public ingress, real ACME, fleet reconnection and target
+kernel qualification are still mandatory. The subsequent existing restore
+runs in the same command session. This is an offline regression-tested
+candidate, not a real-target acceptance claim.

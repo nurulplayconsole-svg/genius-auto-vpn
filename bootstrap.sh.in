@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 [[ $EUID == 0 ]] || { echo ROOT_REQUIRED; exit 1; }
-[[ $# == 1 && ( $1 == --plan || $1 == --apply || $1 == --coexist-plan || $1 == --coexist-apply ) ]] || { echo 'Usage: bootstrap.sh --plan|--apply|--coexist-plan|--coexist-apply'; exit 1; }
+[[ $# == 1 && ( $1 == --plan || $1 == --apply || $1 == --coexist-plan || $1 == --coexist-apply || $1 == --coexist-auto ) ]] || { echo 'Usage: bootstrap.sh --plan|--apply|--coexist-plan|--coexist-apply|--coexist-auto'; exit 1; }
 grep -qx 'ID=ubuntu' /etc/os-release && grep -qx 'VERSION_ID="24.04"' /etc/os-release || { echo UBUNTU_24_04_REQUIRED; exit 1; }
 [[ -d /run/systemd/system ]] || { echo SYSTEMD_REQUIRED; exit 1; }
 if [[ $1 == --coexist-* ]]; then

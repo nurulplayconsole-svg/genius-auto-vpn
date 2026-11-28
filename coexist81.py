@@ -158,12 +158,20 @@ def main():
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--coexist-plan", action="store_true")
     mode.add_argument("--coexist-apply", action="store_true")
+    mode.add_argument("--coexist-auto", action="store_true")
     a = p.parse_args()
     require(os.geteuid() == 0 and identity(SELF_NET) == identity(HOST_NET),
             "COEXIST_HOST_ROOT_REQUIRED")
     audit = host_audit()
     print("R81_21_SHARED_HOST=" + json.dumps(audit, sort_keys=True), flush=True)
     require(not audit["existing_routing_installation"], "EXISTING_ROUTING_INSTALLATION_REFUSED")
+    if a.coexist_auto and not NETNS.exists():
+        import auto_network81 as auto
+        try:auto.prepare(host_public())
+        except auto.Review as e:raise Review(str(e)) from None
+        audit=host_audit()
+        print("R81_AUTO_SHARED_HOST="+json.dumps(audit,sort_keys=True),flush=True)
+        require(not audit["existing_routing_installation"],"EXISTING_ROUTING_INSTALLATION_REFUSED")
     require(NETNS.exists(), "COEXIST_NAMESPACE_PROVISIONING_REQUIRED")
     require(not audit["missing_tools"], "COEXIST_DEPENDENCIES_REQUIRED")
     require(not set(audit["host_routing_port_collisions"]) & {"udp/1701","udp/51826","tcp/18644"},
@@ -179,7 +187,7 @@ def main():
             sum(x.get("linkinfo",{}).get("info_kind")=="veth" for x in links)==1,
             "COEXIST_NAMESPACE_REQUIRES_DEDICATED_VETH")
     public = host_public()
-    if a.coexist_apply:
+    if a.coexist_apply or a.coexist_auto:
         require(sys.stdin.isatty() and sys.stderr.isatty(), "ROOT_INTERACTIVE_REQUIRED")
         require(input("Dedicated namespace persists on reboot; owner-approved HTTP/ACME, SNI+PROXY v1/v2 TLS and UDP 1701/51826 and raw TCP 18644 ingress and egress already provisioned? Type ISOLATED TEST: ") == "ISOLATED TEST",
                 "COEXIST_INGRESS_NOT_CONFIRMED")
