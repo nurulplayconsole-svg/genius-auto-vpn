@@ -7,6 +7,8 @@ import fresh_install as f
 import coexist81 as co
 
 STATE=f.CONF/'activation.json'
+PORT_MARKER=f.CONF/'port-policy-enabled'
+PORT_MARKER_TEXT='R8125_PORT_POLICY_ENABLED\n'
 TIMER='genius-r81-activate.timer'
 SERVICE='genius-r81-activate.service'
 CANDIDATE='CANDIDATE_RESTORED_MANAGEMENT_TEST_PASS\n'
@@ -46,6 +48,29 @@ def ready(a,b,policy,expected,now):
             not a.get('retirement_requested') and not a.get('unknown_drain') and
             (not expected['v6_active'] or b.get('lease_until',0)>now+15))
 
+def port_ready(a,b,expected):
+    """A base prefix sync alone cannot authorize restored forwarding."""
+    return all(d.get('port_policy_enabled') is True and
+               type(d.get('port_synced')) is int and d['port_synced']==n and
+               type(d.get('port_review')) is int and d['port_review']==0
+               and not d.get('port_review_reasons')
+               for d,n in ((a,expected['v7_managed']),(b,expected['v6_active'])))
+
+def port_host_ready(expected):
+    # Read only, under the same lock as the controllers. No FastTrack
+    # attachment requirement: on the target it is qualified separately.
+    sys.path.insert(0,'/opt/genius-fast77')
+    import fast77 as fast
+    import port_host81 as ports
+    if not ports.enabled():return False
+    with fast.lock():
+        for v,n in ((7,expected['v7_managed']),(6,expected['v6_active'])):
+            base,ext=fast.split(fast.rows(v))
+            fast.ownership(v,ext,allow_detached=True)
+            if not ports.present(v,base):return False
+            if len(ports.coverage(v,ports.elements(v,fast)))!=n:return False
+    return True
+
 def prepare(p,counts):
     f.require(f.MARK.read_text()==CANDIDATE,'ACTIVATION_RESTORE_MARKER')
     f.require(f.active(f.PERIMETER),'ACTIVATION_PERIMETER_INACTIVE')
@@ -64,6 +89,10 @@ def prepare(p,counts):
     if isolated:co.verify_service_scope(SERVICE,f.cmd)
     # Restore-marked ownership journals have already passed plan and exact
     # byte readback. The base forwarding perimeter is still default-drop.
+    # Install the opt-in before the restored routing workers start. Old
+    # archives without port journals are safely reconciled by those workers.
+    f.new(PORT_MARKER,PORT_MARKER_TEXT,0o644)
+    f.say('R81_RESTORED_PORT_POLICY=ENABLED_PENDING_READBACK')
     f.replace_owned(f.CONF/'fresh-lineage','R81_RESTORED_VERIFIED\n')
     f.replace_owned(f.MARK,WAITING)
     if isolated:f.new(f.CONF/'namespace-forward-enabled','1\n')
@@ -157,6 +186,13 @@ def tick():
         f.say('R81_ACTIVATION_WAIT=SOURCE_REPORT');return
     if not ready(a,b,policy,d['counts'],time.time()):
         f.say('R81_ACTIVATION_WAIT=RESTORED_FLEET_SYNC');return
+    if not port_ready(a,b,d['counts']):
+        f.say('R81_ACTIVATION_WAIT=PORT_POLICY_SYNC');return
+    try:
+        if not port_host_ready(d['counts']):
+            f.say('R81_ACTIVATION_WAIT=PORT_HOST_READBACK');return
+    except (OSError,ValueError,RuntimeError,KeyError):
+        f.say('R81_ACTIVATION_WAIT=PORT_HOST_READBACK');return
     batch,normal=closure(wan,True)
     f.cmd('nft','-c','-f','-',data=batch.encode())
     f.cmd('nft','-f','-',data=batch.encode())
@@ -169,6 +205,7 @@ def tick():
         f.cmd('nft','-f','-',data=batch.encode())
         f.replace_owned(f.CONF/'perimeter.nft',closed)
         raise
+    f.say('R81_RESTORED_PORT_POLICY=ACTIVE_READBACK_PASS')
     f.say('RESULT=R81_RESTORED_NORMAL_ROUTING_ACTIVE')
 
 if __name__=='__main__':

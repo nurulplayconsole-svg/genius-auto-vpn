@@ -529,3 +529,26 @@ Provider-side public ingress, real ACME, fleet reconnection and target
 kernel qualification are still mandatory. The subsequent existing restore
 runs in the same command session. This is an offline regression-tested
 candidate, not a real-target acceptance claim.
+
+### R81.25J — restored dynamic destination-port policy (target candidate)
+
+R81.25I source activation was verified on all four RouterOS v7 and both
+RouterOS v6 managed routers, including real host egress/NAT/reply counters.
+The target carries the same 71 unique TCP/UDP IPv4 destination ports,
+without recording observed destination IPs. The original prefix policy
+continues to apply, even for a port absent from the port selector.
+The existing encrypted snapshot format preserves nested port ownership
+journals byte-for-byte; recovery validates their envelope and reports
+active, pending and dormant counts. Older snapshots without these journals
+are accepted and the feature is reconciled by the managed routing workers.
+
+The restored target creates the root-owned port enable marker while the
+forwarding perimeter is closed, before the controllers start. The initial
+perimeter remains closed until both original and port-specific fleet sync
+and exact host gate/lease readback pass. The same controllers reconcile
+future eligible managed routers. No live source changes are made here.
+A target still needs external provider/DNS setup, owner authentication,
+source fencing and actual target validation. The coexistence FastTrack
+safety restriction from R81.24 is unchanged. Do not use a candidate on
+the current running source. Offline target acceptance tests:
+`python3 -B r8125_target_acceptance.py`.

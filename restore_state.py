@@ -97,6 +97,20 @@ def credential_check(files):
     return v7,v6
 
 
+def port_journal(j,version):
+    """Validate envelope without dropping any recovery intent or credentials."""
+    p=j.get('port81')
+    if p is None:return None
+    need(isinstance(p,dict) and p.get('schema')==1 and p.get('version')==version
+         and isinstance(p.get('tag'),str) and re.fullmatch(r'g8125-[0-9a-f]{12}',p['tag']) is not None
+         and p.get('phase') in ('PREPARE','ACTIVE','WITHDRAW')
+         and isinstance(p.get('objects'),list) and isinstance(p.get('entries'),dict)
+         and isinstance(p.get('coverage'),list) and 'pending' in p
+         and (p['pending'] is None or isinstance(p['pending'],dict))
+         and type(p.get('expanded')) is bool,'PORT_JOURNAL_SCHEMA')
+    return p
+
+
 def plan(files, validate_registry):
     _, counts = snap.validate(files)
     v7, v6 = credential_check(files)
@@ -111,23 +125,33 @@ def plan(files, validate_registry):
     pending=0
     journals=0
     dormant=0
+    ports={str(v):{'journals':0,'active':0,'pending':0,'dormant':0} for v in (6,7)}
     for path,data in files.items():
         m=V7_JOURNAL.fullmatch(path)
         n=V6_JOURNAL.fullmatch(path)
         if not (m or n):continue
         j=json.loads(data)
         need(isinstance(j,dict) and j.get('schema')==1,'JOURNAL_SCHEMA')
+        known=False
         if m:
             need(j.get('binding')==m[1],'V7_JOURNAL_BINDING')
             if m[1] in v7:
+                known=True
                 need((j.get('ip'),j.get('generation'))==v7[m[1]],'V7_JOURNAL_GENERATION')
             else:dormant+=1
         else:
             slot=int(n[1])
             if slot in v6:
+                known=True
                 need(j.get('binding')==v6[slot],'V6_JOURNAL_BINDING')
             else:dormant+=1
-        if j.get('pending') is not None or (j.get('port81') or {}).get('pending') is not None:pending+=1
+        p=port_journal(j,7 if m else 6)
+        if p is not None:
+            d=ports['7' if m else '6'];d['journals']+=1
+            d['active']+=int(known and p['phase']=='ACTIVE' and p['pending'] is None)
+            d['pending']+=int(p['pending'] is not None or p['phase']!='ACTIVE')
+            d['dormant']+=int(not known)
+        if j.get('pending') is not None or (p is not None and p['pending'] is not None):pending+=1
         journals+=1
     # No old administrators or sessions are activated. New owner is initialized
     # separately. No old host firewall state, leases, runtime status or caches
@@ -139,6 +163,7 @@ def plan(files, validate_registry):
         entries[path]={'owner':owner,'mode':0o600,'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}
     return {'counts':counts,'v7_vaults':len(v7),'v6_vaults':len(v6),
             'journals':journals,'journal_pending':pending,'journal_dormant':dormant,
+            'port_journals':ports,
             'sources':len(registry['rows']),'enabled_sources':sum(r['enabled'] for r in registry['rows']),
             'admin_reset_required':True,'entries':entries}
 
