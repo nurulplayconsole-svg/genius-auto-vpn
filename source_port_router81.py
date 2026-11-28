@@ -53,6 +53,10 @@ def scan_v7(expected):
     import fleet_transport as ft
     from production_router import Router
     from onboard67 import TOPO, rule_details
+    import ownership_read as rd
+    if not any(k=='R8125_LIST' for k,_,_ in rd.QUERIES):
+        rd.QUERIES += (('R8125_LIST','/interface/list/member/print',
+                        '=.proplist=interface,list,disabled,invalid,dynamic'),)
     from durable_router_stage import Store
     from enrollment import PUBLIC_IPV4
     from reconcile import binding,inventory
@@ -88,7 +92,7 @@ def scan_v7(expected):
                     router.j=j;router.peer_row=peer;router.server_key=server
                     # Full existing ownership attestation without calling sync or recovery.
                     now=router.attest(router.routes())
-                    topo=read(TOPO)
+                    topo=read((*TOPO,'R8125_LIST'))
                     scopes=plan.scopes_v7(now,topo,router.scope())
                     scopes,rule_nets,source_excluded,foreign_rules=plan.preserve_rules(scopes,rule_details(now,read))
                     ids={a['id'] for a in j['objects'] if a['kind']=='ROUTE'}
@@ -160,6 +164,8 @@ def worker(expected):
 def main():
     if len(sys.argv)>1 and sys.argv[1]=='--v7-worker':
         print('WORKER_JSON='+json.dumps(worker(sys.argv[2:]),sort_keys=True),flush=True);return
+    need(sys.argv[1:] in ([],['--v7-only']),'MODE')
+    v7_only=sys.argv[1:]==['--v7-only']
     need(os.geteuid()==0,'ROOT_REQUIRED')
     need(Path('/proc/1/ns/net').stat().st_ino==Path('/proc/self/ns/net').stat().st_ino,'HOST_NETWORK_REQUIRED')
     import source_acceptance81 as src
@@ -184,16 +190,19 @@ def main():
         lines=[x for x in p.stdout.splitlines() if x.startswith('WORKER_JSON=')]
         need(p.returncode==0 and len(lines)==1,'V7_READONLY_WORKER')
         seven=json.loads(lines[0].split('=',1)[1])
-    six=scan_v6(v6)
-    for version,items,expected in ((7,seven,len(v7)),(6,six,len(v6))):
+    six=[] if v7_only else scan_v6(v6)
+    groups=[(7,seven,len(v7))] if v7_only else [(7,seven,len(v7)),(6,six,len(v6))]
+    for version,items,expected in groups:
         ready=[r for r in items if r.get('ready') is True]
         report={'expected':expected,'bound_and_planned':len(ready),'reviews':sorted(r.get('reason','UNKNOWN') for r in items if r.get('ready') is not True)}
         for key in ('source_scopes','foreign_policies','source_exclusion_slices','candidate_resources','mangle_rules','protected_networks','static_admission_prefixes','wg_allowed_address_change_required','fasttrack_change_required'):
             report[key]=sum(r[key] for r in ready)
         print('R81_25B_V'+str(version)+'_LIVE_ROUTER_PLAN='+json.dumps(report,sort_keys=True),flush=True)
     print('ROUTER_CONFIGURATION_WRITES=0\nPRODUCTION_FIREWALL_WRITES=0\nPRODUCTION_SERVICE_RESTARTS=0',flush=True)
-    need(len(seven)==len(v7) and len(six)==len(v6) and all(x.get('ready') is True for x in seven+six),'ROUTER_TOPOLOGY_REVIEW')
-    print('RESULT=R81_25B_LIVE_ROUTER_INTENT_PASS',flush=True)
+    if v7_only:
+        print('R81_25C_V6_LIVE_ROUTER_PLAN=NOT_REPEATED_PREVIOUS_PASS_REQUIRED',flush=True)
+    need(len(seven)==len(v7) and (v7_only or len(six)==len(v6)) and all(x.get('ready') is True for x in seven+six),'ROUTER_TOPOLOGY_REVIEW')
+    print('RESULT=R81_25C_V7_ROUTER_INTENT_PASS' if v7_only else 'RESULT=R81_25B_LIVE_ROUTER_INTENT_PASS',flush=True)
 
 if __name__=='__main__':
     try:main()

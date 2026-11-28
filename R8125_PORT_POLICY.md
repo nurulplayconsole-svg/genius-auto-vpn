@@ -79,3 +79,16 @@ observed traffic destination is learned or stored, and no resource intent
 is submitted on the live router. A successful topology report is not
 production activation. Durable lease, lifecycle, restore, host guard and
 rollback integration and an actual disabled-stage readback remain required.
+
+### R81.25C — legacy LAN member compatibility
+
+R81.25B qualified 3/4 v7 and 2/2 v6 routers; one v7 stopped at V7_SCOPE.
+The legacy LAN list is not subject to the eight-interface R67 inferred
+scope limit. Reconcile up to 128 configured legacy members, up to 64
+positively proven L3 scope entries, with exact current interface and list
+readbacks. Explicit invalid/disabled membership rows and positively proven
+unnumbered bridge slaves are not treated as new routed ingress. The listed
+bridge master itself must be proven; any WAN, management-tunnel or ambiguous
+scope is still refused. UTF-8 interface names are accepted only as structured
+API values, never shell or RouterOS CLI script text. The v7-only recheck
+does not repeat the successful v6 RouterOS API or packet test.

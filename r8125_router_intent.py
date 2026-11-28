@@ -21,7 +21,9 @@ def enabled(r):
     return r.get('disabled','false')=='false' and r.get('invalid','false')=='false'
 
 def name(n):
-    return isinstance(n,str) and 0<len(n)<=128 and not n.startswith(('*','!')) and ',' not in n and all(32<=ord(c)<127 for c in n)
+    # These are RouterOS API attribute values, not shell/CLI fragments.
+    # UTF-8 interface names are allowed; control/negation/list syntax is not.
+    return isinstance(n,str) and 0<len(n.encode())<=128 and n.isprintable() and not n.startswith(('*','!')) and ',' not in n
 
 def subtract(base,excluded):
     result=[ip.IPv4Network(x) for x in base]
@@ -45,11 +47,25 @@ def foreign_exclusions(routes,owned,addresses):
     return tuple(str(x) for x in ip.collapse_addresses(nets))
 
 def scopes_v7(rows,topo,scope):
-    if scope=={'list':'LAN'}:
-        interfaces=sorted({r['interface'] for r in rows['LIST'] if r.get('list')=='LAN' and enabled(r)})
-    else:interfaces=scope['interfaces']
-    need(0<len(interfaces)<=8 and len(set(interfaces))==len(interfaces) and all(name(i) for i in interfaces),'V7_SCOPE')
+    legacy=scope=={'list':'LAN'}
+    # A pre-R67 LAN interface list can legitimately contain many physical
+    # ports, unlike an inferred R67 scope (which is limited to eight L3
+    # interfaces). Read its complete flags and distinguish routed L3 ingress
+    # from positively proven, unnumbered L2 members.
+    members=topo.get('R8125_LIST',rows['LIST'])
+    if 'R8125_LIST' in topo:
+        need(sorted((r.get('list',''),r.get('interface','')) for r in members)==
+             sorted((r.get('list',''),r.get('interface','')) for r in rows['LIST']),'V7_LIST_DRIFT')
+    if legacy:
+        interfaces=sorted({r['interface'] for r in members if r.get('list')=='LAN' and enabled(r)})
+        need(0<len(interfaces)<=128,'V7_LAN_LIST_COUNT')
+    else:
+        interfaces=scope['interfaces']
+        need(0<len(interfaces)<=8,'V7_EXPLICIT_SCOPE_COUNT')
+    need(len(set(interfaces))==len(interfaces) and all(name(i) for i in interfaces),'V7_SCOPE_INTERFACE_NAME')
     ifaces={r['name']:r for r in topo['R67_IF']}
+    need(len(ifaces)==len(topo['R67_IF']),'V7_INTERFACE_DUPLICATE')
+    need(all(dev in ifaces for dev in interfaces),'V7_SCOPE_INTERFACE_UNRESOLVED')
     vrfs=topo['R67_VRF']
     need(len(vrfs)==1 and vrfs[0].get('name','main')=='main' and vrfs[0].get('interfaces')=='all'
          and enabled(vrfs[0]),'V7_VRF')
@@ -57,7 +73,7 @@ def scopes_v7(rows,topo,scope):
     for a in rows['ADDR']:
         if enabled(a):
             allnets.setdefault(a['interface'],[]).append(ip.IPv4Interface(a['address']).network)
-    wan={r['interface'] for r in rows['LIST'] if r.get('list','').casefold()=='wan' and enabled(r)}
+    wan={r['interface'] for r in members if r.get('list','').casefold()=='wan' and enabled(r)}
     wan|={r['interface'] for r in topo['R67_DHCPC'] if enabled(r)}
     main_default=[r for r in rows['ROUTE'] if enabled(r) and r.get('active')=='true'
                   and r.get('routing-table')=='main' and r.get('dst-address')=='0.0.0.0/0']
@@ -80,19 +96,31 @@ def scopes_v7(rows,topo,scope):
         wan|=hops
     bridge={r['interface']:r['bridge'] for r in topo['R67_BRIDGE'] if enabled(r)}
     wan|={b for n,b in bridge.items() if n in wan}
-    result=[]
+    result=[];l2=[]
     for dev in interfaces:
-        r=ifaces.get(dev,{})
-        need(dev not in wan and dev not in bridge and dev!=WG and enabled(r)
-             and r.get('running')=='true' and r.get('type') in ('bridge','ether','vlan','bonding','wlan','wifi'),'V7_LAN_WAN_OVERLAP')
+        r=ifaces[dev]
+        need(dev not in wan and dev!=WG and bridge.get(dev) not in wan,'V7_LAN_WAN_OVERLAP')
+        if legacy and dev in bridge and not allnets.get(dev):
+            # A bridge slave is not a separate routed source. Its master
+            # must itself be listed and positively proven below.
+            need(bridge[dev] in interfaces and bridge[dev]!=dev,'V7_UNPROVEN_BRIDGE_MASTER')
+            l2.append((dev,bridge[dev]));continue
+        if legacy and not enabled(r) and not allnets.get(dev):
+            # Disabled, unnumbered interfaces cannot be current L3 ingress.
+            # A future live reconciliation must re-evaluate before admission.
+            continue
+        need(dev not in bridge and enabled(r) and r.get('running')=='true'
+             and r.get('type') in ('bridge','ether','vlan','bonding','wlan','wifi'),'V7_LAN_INTERFACE_REVIEW')
         nets=[ip.IPv4Interface(a['address']).network for a in rows['ADDR']
               if a.get('interface')==dev and enabled(a) and a.get('dynamic')=='false'
               and ip.IPv4Interface(a['address']).network.prefixlen<32]
         ns=tuple(str(n) for n in ip.collapse_addresses(nets))
         need(ns and not any(ip.IPv4Network(n).overlaps(ip.IPv4Network('10.253.246.0/24')) for n in ns),'V7_LAN_SOURCE')
         if 'sources' in scope:need(list(ns)==scope['sources'].get(dev),'V7_SCOPE_DRIFT')
+        need(not any(ip.IPv4Network(n).overlaps(ip.IPv4Network(old)) for _,old in result for n in ns),'V7_LAN_SUBNET_OVERLAP')
         result.extend((dev,n) for n in ns)
-    need(len(result)<=32,'V7_SCOPE_LIMIT')
+    need(all(master in {dev for dev,_ in result} for _,master in l2),'V7_UNPROVEN_BRIDGE_MASTER')
+    need(0<len(result)<=(64 if legacy else 32),'V7_SCOPE_LIMIT')
     return tuple(result)
 
 def preserve_rules(scopes,rules):

@@ -69,6 +69,45 @@ class RouterIntentTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'V7_LAN_WAN_OVERLAP'):r.scopes_v7(bad,topo,{'list':'LAN'})
         bad=deepcopy(rows);bad['ROUTE'][0]['gateway']='unknown';bad['ROUTE'][0]['immediate-gw']='unknown'
         with self.assertRaisesRegex(ValueError,'V7_WAN_PROOF'):r.scopes_v7(bad,topo,{'list':'LAN'})
+    def test_large_legacy_lan_list_proven_l2_members(self):
+        members=['bridge-LAN']+['ether'+str(i) for i in range(2,18)]
+        rows={'LIST':[{'list':'LAN','interface':x} for x in members]+[
+                      {'list':'LAN','interface':'*A'},{'list':'WAN','interface':'ether1'}],
+              'ADDR':[{'address':'192.168.1.1/24','interface':'bridge-LAN','dynamic':'false'},
+                      {'address':'100.64.2.2/24','interface':'ether1','dynamic':'true'}],
+              'ROUTE':[{'dst-address':'0.0.0.0/0','active':'true','routing-table':'main','gateway':'100.64.2.1','immediate-gw':'100.64.2.1%ether1'}]}
+        topo={'R67_IF':[{'name':i,'running':'true','type':'bridge' if i=='bridge-LAN' else 'ether'} for i in members+['ether1']],
+              'R67_DHCPC':[{'interface':'ether1'}],
+              'R67_BRIDGE':[{'interface':i,'bridge':'bridge-LAN'} for i in members[1:]],
+              'R67_VRF':[{'name':'main','interfaces':'all'}],
+              'R8125_LIST':[dict(x,invalid='true' if x['interface']=='*A' else 'false') for x in rows['LIST']]}
+        self.assertEqual(r.scopes_v7(rows,topo,{'list':'LAN'}),(('bridge-LAN','192.168.1.0/24'),))
+        bad=deepcopy(topo);bad['R8125_LIST'][-2]['invalid']='false'
+        with self.assertRaisesRegex(ValueError,'V7_SCOPE_INTERFACE_NAME'):
+            r.scopes_v7(rows,bad,{'list':'LAN'})
+        bad=deepcopy(topo);bad['R67_DHCPC'].append({'interface':'ether2'})
+        with self.assertRaisesRegex(ValueError,'V7_LAN_WAN_OVERLAP'):
+            r.scopes_v7(rows,bad,{'list':'LAN'})
+        bad=deepcopy(topo);bad['R67_BRIDGE'][0]['bridge']='unknown'
+        with self.assertRaisesRegex(ValueError,'V7_UNPROVEN_BRIDGE_MASTER'):
+            r.scopes_v7(rows,bad,{'list':'LAN'})
+        bad=deepcopy(topo);bad['R8125_LIST'].pop()
+        with self.assertRaisesRegex(ValueError,'V7_LIST_DRIFT'):
+            r.scopes_v7(rows,bad,{'list':'LAN'})
+    def test_named_selector_api_only_and_extended_legacy_limit(self):
+        self.assertTrue(r.name('LAN অফিস'))
+        for bad in ('!LAN','*1','LAN,other','LAN\nother',''):
+            self.assertFalse(r.name(bad))
+        devs=['LAN'+str(i) for i in range(12)]
+        rows={'LIST':[{'list':'LAN','interface':i} for i in devs]+[{'list':'WAN','interface':'WAN'}],
+              'ADDR':[{'address':'192.168.'+str(i)+'.1/24','interface':d,'dynamic':'false'} for i,d in enumerate(devs)]+[
+                  {'address':'100.64.2.2/24','interface':'WAN','dynamic':'true'}],
+              'ROUTE':[{'dst-address':'0.0.0.0/0','active':'true','routing-table':'main','gateway':'100.64.2.1','immediate-gw':'100.64.2.1%WAN'}]}
+        topo={'R67_IF':[{'name':i,'running':'true','type':'ether'} for i in devs+['WAN']],
+              'R67_DHCPC':[{'interface':'WAN'}],'R67_BRIDGE':[], 'R67_VRF':[{'name':'main','interfaces':'all'}]}
+        self.assertEqual(len(r.scopes_v7(rows,topo,{'list':'LAN'})),12)
+        with self.assertRaisesRegex(ValueError,'V7_EXPLICIT_SCOPE_COUNT'):
+            r.scopes_v7(rows,topo,{'interfaces':devs})
     def test_write_rejected(self):
         with self.assertRaisesRegex(ValueError,'READ_ONLY_API_WRITE_REFUSED'):
             s.forbid_write(['/ip/route/add'])
