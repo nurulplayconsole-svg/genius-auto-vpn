@@ -98,7 +98,13 @@ def scopes_v7(rows,topo,scope,diagnostics=None):
     # no current interface to select; never delete or route to such a member.
     if diagnostics is None:diagnostics={}
     diagnostics.update({'resolved_id_members':0,'orphan_id_members':0,
-                        'skipped_inactive_members':0,'literal_comma_members':0})
+                        'skipped_inactive_members':0,'literal_comma_members':0,
+                        'protected_unresolved_addresses':0,
+                        'actual_interface_address_mappings':0,
+                        'skipped_down_interfaces':0,'skipped_loopback_interfaces':0,
+                        'orphan_topology_references':0})
+    def orphan(ref):
+        return complete and isinstance(ref,str) and bool(re.fullmatch(r'\*[0-9A-Fa-f]+',ref)) and resolve_ref(ref,ifaces,ids) is None
     def list_refs(label):
         found=set()
         for m in members:
@@ -109,8 +115,7 @@ def scopes_v7(rows,topo,scope,diagnostics=None):
             ref=m.get('interface','')
             dev=resolve_ref(ref,ifaces,ids)
             if dev is None:
-                need(complete and isinstance(ref,str) and re.fullmatch(r'\*[0-9A-Fa-f]+',ref),
-                     'V7_LIST_REFERENCE_UNRESOLVED')
+                need(orphan(ref),'V7_LIST_REFERENCE_UNRESOLVED')
                 diagnostics['orphan_id_members']+=1
                 continue
             if dev!=ref:diagnostics['resolved_id_members']+=1
@@ -128,43 +133,74 @@ def scopes_v7(rows,topo,scope,diagnostics=None):
     vrfs=topo['R67_VRF']
     need(len(vrfs)==1 and vrfs[0].get('name','main')=='main' and vrfs[0].get('interfaces')=='all'
          and enabled(vrfs[0]),'V7_VRF')
-    allnets={}
-    for a in rows['ADDR']:
-        if enabled(a):
-            dev=resolve_ref(a['interface'],ifaces,ids)
-            need(dev is not None,'V7_ADDRESS_INTERFACE_UNRESOLVED')
-            allnets.setdefault(dev,[]).append(ip.IPv4Interface(a['address']).network)
+    # RouterOS may retain invalid/dormant IPv4 address objects, and an
+    # address configured on a bridge port can actually belong to the bridge.
+    # Only actual-interface gives positive L3 proof. Unresolved addresses
+    # remain protected by foreign_exclusions(), never become LAN selectors.
+    detail=topo.get('R8125_ADDR',rows['ADDR'])
+    if 'R8125_ADDR' in topo:
+        keys=('.id','address','interface','disabled','dynamic','comment')
+        def address_projection(items):
+            return sorted(tuple(a.get(k,'') for k in keys) for a in items)
+        need(address_projection(detail)==address_projection(rows['ADDR']),'V7_ADDRESS_SNAPSHOT_DRIFT')
+    allnets={};staticnets={};unknown=[]
+    for a in detail:
+        if not enabled(a):continue
+        net=ip.IPv4Interface(a['address']).network
+        ref=a.get('actual-interface') or a.get('interface','')
+        dev=resolve_ref(ref,ifaces,ids)
+        if dev is None:
+            unknown.append(net)
+            diagnostics['protected_unresolved_addresses']+=1
+            continue
+        if a.get('actual-interface') and a['actual-interface']!=a.get('interface'):
+            diagnostics['actual_interface_address_mappings']+=1
+        allnets.setdefault(dev,[]).append(net)
+        if a.get('dynamic')=='false' and net.prefixlen<32:
+            staticnets.setdefault(dev,[]).append(net)
     wan=list_refs('wan')
     for d in topo['R67_DHCPC']:
         if not enabled(d):continue
         dev=resolve_ref(d['interface'],ifaces,ids)
+        if dev is None and orphan(d['interface']):
+            diagnostics['orphan_topology_references']+=1
+            continue
         need(dev is not None,'V7_DHCP_INTERFACE_UNRESOLVED')
         wan.add(dev)
     main_default=[r for r in rows['ROUTE'] if enabled(r) and r.get('active')=='true'
                   and r.get('routing-table')=='main' and r.get('dst-address')=='0.0.0.0/0']
     need(bool(main_default),'V7_MAIN_DEFAULT')
     for r in main_default:
-        hops=set()
+        hops=set();explicit=set();unknown_next_hop=False
         for key in ('gateway','immediate-gw'):
             for value in r.get(key,'').split(','):
                 value=value.strip().split('@',1)[0]
                 if '%' in value:
                     value,dev=value.split('%',1)
                     resolved=resolve_ref(dev,ifaces,ids)
-                    if resolved is not None:hops.add(resolved)
+                    if resolved is not None:hops.add(resolved);explicit.add(resolved)
                 resolved=resolve_ref(value,ifaces,ids)
-                if resolved is not None:hops.add(resolved)
+                if resolved is not None:hops.add(resolved);explicit.add(resolved)
                 else:
                     try:a=ip.IPv4Address(value)
                     except ValueError:continue
                     hops|={dev for dev,ns in allnets.items() if any(a in n for n in ns)}
+                    unknown_next_hop|=any(a in n for n in unknown)
         # Unresolved/ambiguous egress is not a reason to broaden LAN matching.
         need(hops and WG not in hops,'V7_WAN_PROOF')
+        # For an unresolved network that overlaps the gateway, accept only
+        # a single explicitly resolved next hop, not ambiguous multipath.
+        need(not unknown_next_hop or (len(explicit)==1 and
+             all(',' not in r.get(k,'') for k in ('gateway','immediate-gw'))),
+             'V7_UNKNOWN_ADDRESS_WAN_OVERLAP')
         wan|=hops
     bridge={}
     for m in topo['R67_BRIDGE']:
         if not enabled(m):continue
         dev=resolve_ref(m['interface'],ifaces,ids);master=resolve_ref(m['bridge'],ifaces,ids)
+        if dev is None and orphan(m['interface']):
+            diagnostics['orphan_topology_references']+=1
+            continue
         need(dev is not None and master is not None and dev not in bridge,'V7_BRIDGE_REFERENCE_REVIEW')
         bridge[dev]=master
     wan|={b for n,b in bridge.items() if n in wan}
@@ -177,21 +213,28 @@ def scopes_v7(rows,topo,scope,diagnostics=None):
             # must itself be listed and positively proven below.
             need(bridge[dev] in interfaces and bridge[dev]!=dev,'V7_UNPROVEN_BRIDGE_MASTER')
             l2.append((dev,bridge[dev]));continue
-        if legacy and not enabled(r) and not allnets.get(dev):
-            # Disabled, unnumbered interfaces cannot be current L3 ingress.
-            # A future live reconciliation must re-evaluate before admission.
+        if legacy and (not enabled(r) or r.get('running')=='false'):
+            # No current forwarded ingress; configured prefixes stay
+            # protected. Re-evaluate when the link returns.
+            diagnostics['skipped_down_interfaces']+=1
+            continue
+        if legacy and r.get('type')=='loopback' and dev not in bridge:
+            diagnostics['skipped_loopback_interfaces']+=1
             continue
         safe_selector(dev)
+        typ=r.get('type','')
+        diagnostics['scope_blocked']={'type':typ if re.fullmatch(r'[A-Za-z0-9_-]{1,32}',typ) else 'unknown',
+            'running':r.get('running')=='true','enabled':enabled(r),'bridge_slave':dev in bridge,
+            'configured_l3':len(allnets.get(dev,[])),'static_l3':len(staticnets.get(dev,[]))}
         need(dev not in bridge and enabled(r) and r.get('running')=='true'
              and r.get('type') in ('bridge','ether','vlan','bonding','wlan','wifi'),'V7_LAN_INTERFACE_REVIEW')
-        nets=[ip.IPv4Interface(a['address']).network for a in rows['ADDR']
-              if resolve_ref(a.get('interface',''),ifaces,ids)==dev and enabled(a) and a.get('dynamic')=='false'
-              and ip.IPv4Interface(a['address']).network.prefixlen<32]
+        nets=staticnets.get(dev,[])
         ns=tuple(str(n) for n in ip.collapse_addresses(nets))
         need(ns and not any(ip.IPv4Network(n).overlaps(ip.IPv4Network('10.253.246.0/24')) for n in ns),'V7_LAN_SOURCE')
         if 'sources' in scope:need(list(ns)==scope['sources'].get(dev),'V7_SCOPE_DRIFT')
         need(not any(ip.IPv4Network(n).overlaps(ip.IPv4Network(old)) for _,old in result for n in ns),'V7_LAN_SUBNET_OVERLAP')
         result.extend((dev,n) for n in ns)
+        diagnostics.pop('scope_blocked',None)
     need(all(master in {dev for dev,_ in result} for _,master in l2),'V7_UNPROVEN_BRIDGE_MASTER')
     need(0<len(result)<=(64 if legacy else 32),'V7_SCOPE_LIMIT')
     return tuple(result)

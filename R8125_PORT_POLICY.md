@@ -107,3 +107,19 @@ are structured single-value API attributes, not CLI script text; disabled
 resource readback remains mandatory before production. Aggregate counters
 report resolved IDs, orphans, inactive references and literal comma names.
 VPS/firewall/router production configuration remains untouched.
+
+### R81.25E — actual IPv4 interface and non-routed address references
+
+R81.25D encountered two V7_ADDRESS_INTERFACE_UNRESOLVED reviews on routers
+that previously planned successfully, and one V7_LAN_INTERFACE_REVIEW.
+Retain unresolved address prefixes as protected destinations, without
+claiming them as valid L3 source scopes. Read and compare the actual-interface
+and invalid flags of address objects (including configured bridge-port
+addresses that really belong to their bridge). If an unresolved prefix
+overlaps the WAN next hop, require an independently resolved single egress.
+Explicitly disabled/down legacy LAN members and loopbacks cannot currently
+carry forwarded LAN ingress; their configured network exclusions remain.
+Any active unproven interface is still refused, with sanitized type, state,
+and L3/bridge counts in the review output. No addresses, interface names,
+credentials, or live traffic are reported. The scope is read-only; no
+production activation or successful final live result is asserted.

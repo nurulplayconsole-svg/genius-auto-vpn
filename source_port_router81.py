@@ -58,7 +58,9 @@ def scan_v7(expected):
         rd.QUERIES += (('R8125_LIST','/interface/list/member/print',
                         '=.proplist=interface,list,disabled,invalid,dynamic'),
                        ('R8125_IF_ID','/interface/print',
-                        '=.proplist=.id,name,type,running,disabled'))
+                        '=.proplist=.id,name,type,running,disabled'),
+                       ('R8125_ADDR','/ip/address/print',
+                        '=.proplist=.id,address,interface,comment,disabled,dynamic,invalid,actual-interface,network'))
     from durable_router_stage import Store
     from enrollment import PUBLIC_IPV4
     from reconcile import binding,inventory
@@ -82,6 +84,7 @@ def scan_v7(expected):
         saved=[(p,ft.prepare_saved(snap,rows,vault,p)) for p in selected]
     def one(pair):
         p,creds=pair
+        diagnostics={}
         try:
             bid=p['binding'];d=rt.STATE/'r55-fleet'/bid
             need(d.is_dir() and (d/'r49-stage.lock').is_file(),'V7_EXISTING_JOURNAL')
@@ -94,16 +97,25 @@ def scan_v7(expected):
                     router.j=j;router.peer_row=peer;router.server_key=server
                     # Full existing ownership attestation without calling sync or recovery.
                     now=router.attest(router.routes())
-                    topo=read((*TOPO,'R8125_LIST','R8125_IF_ID'))
+                    topo=read((*TOPO,'R8125_LIST','R8125_IF_ID','R8125_ADDR'))
                     # An interface disappearing during readback is not a
                     # stable orphan. Confirm both fixed inventories again.
-                    verify=read(('R8125_LIST','R8125_IF_ID'))
+                    verify=read(('R8125_LIST','R8125_IF_ID','R8125_ADDR'))
                     def stable(rows):
                         return sorted(json.dumps(r,sort_keys=True) for r in rows)
                     need(all(stable(topo[k])==stable(verify[k]) for k in verify),'V7_INTERFACE_REFERENCE_DRIFT')
-                    diagnostics={}
                     scopes=plan.scopes_v7(now,topo,router.scope(),diagnostics)
-                    scopes,rule_nets,source_excluded,foreign_rules=plan.preserve_rules(scopes,rule_details(now,read))
+                    rules=rule_details(now,read)
+                    ifaces,ids,_=plan.reference_index(topo)
+                    normalized=[]
+                    for rule in rules:
+                        rule=dict(rule)
+                        if plan.enabled(rule) and rule.get('interface'):
+                            resolved=plan.resolve_ref(rule['interface'],ifaces,ids)
+                            need(resolved is not None,'V7_ROUTING_RULE_INTERFACE_UNRESOLVED')
+                            rule['interface']=resolved
+                        normalized.append(rule)
+                    scopes,rule_nets,source_excluded,foreign_rules=plan.preserve_rules(scopes,normalized)
                     ids={a['id'] for a in j['objects'] if a['kind']=='ROUTE'}
                     mid={a['id'] for a in j['objects'] if a['kind']=='MANGLE'}
                     protected=plan.foreign_exclusions(now['ROUTE'],ids,now['ADDR'])
@@ -115,7 +127,10 @@ def scan_v7(expected):
                     need(not any(tag in str(v) for rs in now.values() for r in rs for v in r.values()),'V7_NEW_TAG_COLLISION')
                     result=plan.summary(draft)
                     return dict(result,ready=True,source_scopes=len(scopes),foreign_policies=foreign_rules,source_exclusion_slices=source_excluded,**diagnostics)
-        except Exception as e:return {'ready':False,'reason':code(e)}
+        except Exception as e:
+            result={'ready':False,'reason':code(e)}
+            if diagnostics.get('scope_blocked'):result['scope_blocked']=diagnostics['scope_blocked']
+            return result
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:results=list(pool.map(one,saved))
     return results
 
@@ -207,14 +222,18 @@ def main():
         for key in ('source_scopes','foreign_policies','source_exclusion_slices','candidate_resources','mangle_rules','protected_networks','static_admission_prefixes','wg_allowed_address_change_required','fasttrack_change_required'):
             report[key]=sum(r[key] for r in ready)
         if version==7:
-            for key in ('resolved_id_members','orphan_id_members','skipped_inactive_members','literal_comma_members'):
+            for key in ('resolved_id_members','orphan_id_members','skipped_inactive_members','literal_comma_members',
+                        'protected_unresolved_addresses','actual_interface_address_mappings',
+                        'skipped_down_interfaces','skipped_loopback_interfaces','orphan_topology_references'):
                 report[key]=sum(r.get(key,0) for r in ready)
+            report['review_details']=[{'reason':r['reason'],**({'scope_blocked':r['scope_blocked']} if 'scope_blocked' in r else {})}
+                                      for r in items if r.get('ready') is not True]
         print('R81_25B_V'+str(version)+'_LIVE_ROUTER_PLAN='+json.dumps(report,sort_keys=True),flush=True)
     print('ROUTER_CONFIGURATION_WRITES=0\nPRODUCTION_FIREWALL_WRITES=0\nPRODUCTION_SERVICE_RESTARTS=0',flush=True)
     if v7_only:
-        print('R81_25D_V6_LIVE_ROUTER_PLAN=NOT_REPEATED_PREVIOUS_PASS_REQUIRED',flush=True)
+        print('R81_25E_V6_LIVE_ROUTER_PLAN=NOT_REPEATED_PREVIOUS_PASS_REQUIRED',flush=True)
     need(len(seven)==len(v7) and (v7_only or len(six)==len(v6)) and all(x.get('ready') is True for x in seven+six),'ROUTER_TOPOLOGY_REVIEW')
-    print('RESULT=R81_25D_V7_ROUTER_INTENT_PASS' if v7_only else 'RESULT=R81_25B_LIVE_ROUTER_INTENT_PASS',flush=True)
+    print('RESULT=R81_25E_V7_ROUTER_INTENT_PASS' if v7_only else 'RESULT=R81_25B_LIVE_ROUTER_INTENT_PASS',flush=True)
 
 if __name__=='__main__':
     try:main()
