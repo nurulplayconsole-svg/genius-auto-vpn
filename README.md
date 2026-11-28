@@ -234,3 +234,21 @@ checks and source-offline confirmation. This change does not modify any
 Collector producer, endpoint, DNS, source registry, live router, or source VPS.
 Real target qualification and approved cutover are still required; no source
 cloud resource should be deleted based on a plan result.
+
+## R81.19: encrypted fleet-continuity audit (source read-only)
+
+`backup_domain_audit.py --source-check --private-key <existing-private-path>
+--expected-v7 4 --expected-v6 2` verifies a fresh, exact remote encrypted
+snapshot and checks coverage of all expected registered/managed peers. Each
+v7 OWNED clean journal must contain the permanent domain, UDP 51826 and the
+public identity derived from the archived WireGuard server key in both its
+current and original peer objects. Each v6 active API-bound router must have
+its clean recovery journal. The v6 on-router DNS scheduler is not part of the
+server archive; this audit cannot prove its behavior after target IP change.
+Missing, stale, pending, dormant or inconsistent state is REVIEW, not PASS.
+Only aggregate counts and fixed diagnostic categories are emitted. The
+existing local private-key path is used only on the authorized source; it is
+not needed for independent GitHub escrow recovery on a new host. No router
+API, production configuration, service, backup publisher, feed, or DNS
+change is performed. This is additional archive evidence, not target live
+qualification. The R81.18 target installer pin is unchanged.
