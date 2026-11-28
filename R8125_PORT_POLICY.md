@@ -49,3 +49,33 @@ existing feed 8080 preservation, lease expiry, existing and new flow
 revocation, and management access. No live router or firewall is mutated.
 The host gate is **not yet integrated into the production ownership lifecycle**;
 a lab PASS does not prove live RouterOS compatibility or activate the feature.
+
+## R81.25B — live RouterOS topology readback and inert rule plan
+
+R81.25A source acceptance returned 4 v7 / 2 v6 clean ownership journals.
+The isolated WG and L2TP candidate host gate each returned 284 successful
+selected-port probes, with denial, management, lease and revocation PASS.
+Those completed packet tests are not repeated by this step.
+
+The broad port policy needs proof beyond the old narrow prefix route check.
+`source_port_router81.py` uses the installed identity-bound read-only API
+connections, checks exact existing journal ownership, and obtains the real
+LAN/WAN scope, local routes, foreign specific routes, and routing-rule
+dependencies. It emits aggregate counts or sanitized review reasons only.
+The v7 worker opens the existing encrypted managed SQLite vault in read-only
+mode, uses a temporary root-owned script path and monitor credential, and
+explicitly refuses every API write. The v6 reader uses live_links, not refresh.
+It does not modify production services or configuration.
+
+`r8125_router_intent.py` builds disabled resource intents in memory:
+a dedicated mark and non-main table, restricted source/interface selectors,
+exact 12-port-or-smaller chunks, port-only NAT for v7, and timed destination
+admission coverage computed from static infrastructure exclusions only.
+Existing prefix-path resources are untouched. Foreign policies are preserved
+by conservative destination exclusions or source slices. RouterOS v7
+FastTrack needs an independently verified exclusion of both owned marks;
+no change to an existing unrelated marking policy is assumed safe. No
+observed traffic destination is learned or stored, and no resource intent
+is submitted on the live router. A successful topology report is not
+production activation. Durable lease, lifecycle, restore, host guard and
+rollback integration and an actual disabled-stage readback remain required.

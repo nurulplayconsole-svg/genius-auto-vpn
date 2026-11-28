@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""R81.25B: deterministic, inert RouterOS port-route resource planner.
+
+Only configured infrastructure networks and routes are read. Never learn an
+observed destination, emit credentials, or execute a command. The resulting
+resource shapes still require the production lifecycle/host ownership changes.
+"""
+import hashlib
+import ipaddress as ip
+import re
+
+from r8125_port_policy import PORTS, exclusions, PROTOCOLS
+
+WG='genius-auto-vpn-r16'
+PPP='genius-l2tp-r70'
+
+def need(ok,code):
+    if not ok:raise ValueError(code)
+
+def enabled(r):
+    return r.get('disabled','false')=='false' and r.get('invalid','false')=='false'
+
+def name(n):
+    return isinstance(n,str) and 0<len(n)<=128 and not n.startswith(('*','!')) and ',' not in n and all(32<=ord(c)<127 for c in n)
+
+def subtract(base,excluded):
+    result=[ip.IPv4Network(x) for x in base]
+    for cut in ip.collapse_addresses(ip.IPv4Network(x) for x in excluded):
+        nxt=[]
+        for net in result:
+            if not net.overlaps(cut):nxt.append(net)
+            elif cut.subnet_of(net) and cut!=net:nxt.extend(net.address_exclude(cut))
+        result=nxt
+    return tuple(str(x) for x in ip.collapse_addresses(result))
+
+def foreign_exclusions(routes,owned,addresses):
+    """All configured local and specific foreign prefixes, even inactive routes.
+    An exact journal-owned feed route is the only route allowed to be ignored.
+    """
+    nets=[ip.IPv4Interface(a['address']).network for a in addresses if enabled(a)]
+    for row in routes:
+        if not enabled(row) or row.get('.id') in owned:continue
+        n=ip.IPv4Network(row['dst-address'],strict=False)
+        if n.prefixlen:nets.append(n)
+    return tuple(str(x) for x in ip.collapse_addresses(nets))
+
+def scopes_v7(rows,topo,scope):
+    if scope=={'list':'LAN'}:
+        interfaces=sorted({r['interface'] for r in rows['LIST'] if r.get('list')=='LAN' and enabled(r)})
+    else:interfaces=scope['interfaces']
+    need(0<len(interfaces)<=8 and len(set(interfaces))==len(interfaces) and all(name(i) for i in interfaces),'V7_SCOPE')
+    ifaces={r['name']:r for r in topo['R67_IF']}
+    vrfs=topo['R67_VRF']
+    need(len(vrfs)==1 and vrfs[0].get('name','main')=='main' and vrfs[0].get('interfaces')=='all'
+         and enabled(vrfs[0]),'V7_VRF')
+    allnets={}
+    for a in rows['ADDR']:
+        if enabled(a):
+            allnets.setdefault(a['interface'],[]).append(ip.IPv4Interface(a['address']).network)
+    wan={r['interface'] for r in rows['LIST'] if r.get('list','').casefold()=='wan' and enabled(r)}
+    wan|={r['interface'] for r in topo['R67_DHCPC'] if enabled(r)}
+    main_default=[r for r in rows['ROUTE'] if enabled(r) and r.get('active')=='true'
+                  and r.get('routing-table')=='main' and r.get('dst-address')=='0.0.0.0/0']
+    need(bool(main_default),'V7_MAIN_DEFAULT')
+    for r in main_default:
+        hops=set()
+        for key in ('gateway','immediate-gw'):
+            for value in r.get(key,'').split(','):
+                value=value.strip().split('@',1)[0]
+                if '%' in value:
+                    value,dev=value.split('%',1)
+                    if dev in ifaces:hops.add(dev)
+                if value in ifaces:hops.add(value)
+                else:
+                    try:a=ip.IPv4Address(value)
+                    except ValueError:continue
+                    hops|={dev for dev,ns in allnets.items() if any(a in n for n in ns)}
+        # Unresolved/ambiguous egress is not a reason to broaden LAN matching.
+        need(hops and WG not in hops,'V7_WAN_PROOF')
+        wan|=hops
+    bridge={r['interface']:r['bridge'] for r in topo['R67_BRIDGE'] if enabled(r)}
+    wan|={b for n,b in bridge.items() if n in wan}
+    result=[]
+    for dev in interfaces:
+        r=ifaces.get(dev,{})
+        need(dev not in wan and dev not in bridge and dev!=WG and enabled(r)
+             and r.get('running')=='true' and r.get('type') in ('bridge','ether','vlan','bonding','wlan','wifi'),'V7_LAN_WAN_OVERLAP')
+        nets=[ip.IPv4Interface(a['address']).network for a in rows['ADDR']
+              if a.get('interface')==dev and enabled(a) and a.get('dynamic')=='false'
+              and ip.IPv4Interface(a['address']).network.prefixlen<32]
+        ns=tuple(str(n) for n in ip.collapse_addresses(nets))
+        need(ns and not any(ip.IPv4Network(n).overlaps(ip.IPv4Network('10.253.246.0/24')) for n in ns),'V7_LAN_SOURCE')
+        if 'sources' in scope:need(list(ns)==scope['sources'].get(dev),'V7_SCOPE_DRIFT')
+        result.extend((dev,n) for n in ns)
+    need(len(result)<=32,'V7_SCOPE_LIMIT')
+    return tuple(result)
+
+def preserve_rules(scopes,rules):
+    """Never override a foreign policy rule with a broad mangle route.
+    Destination-defined policies become exclusions. Source-only policies
+    remove the corresponding LAN source slices from the new feature only.
+    Rules with unknown semantics require review instead of a blind override.
+    """
+    kept=list(scopes);destinations=[];source_excluded=0;foreign=0
+    for r in rules:
+        if not enabled(r):continue
+        need(r.get('action') in ('lookup','lookup-only-in-table','drop','unreachable'),'RULE_ACTION')
+        if r.get('routing-mark') not in (None,'','main'):continue
+        iface=r.get('interface','')
+        need(not iface or name(iface),'RULE_INTERFACE')
+        try:src=ip.IPv4Network(r.get('src-address') or '0.0.0.0/0',strict=False)
+        except ValueError:raise ValueError('RULE_SOURCE') from None
+        try:dst=ip.IPv4Network(r.get('dst-address') or '0.0.0.0/0',strict=False)
+        except ValueError:raise ValueError('RULE_DEST') from None
+        matching=[(n,s) for n,s in kept if (not iface or n==iface) and ip.IPv4Network(s).overlaps(src)]
+        if not matching:continue
+        foreign+=1
+        if dst.prefixlen:
+            destinations.append(str(dst));continue
+        new=[]
+        for n,s in kept:
+            if (n,s) in matching:
+                source_excluded+=1
+                new.extend((n,x) for x in subtract((s,),(str(src),)))
+            else:new.append((n,s))
+        kept=new
+    need(kept and len(kept)<=64,'FOREIGN_POLICY_COVERS_LAN')
+    return tuple(kept),tuple(destinations),source_excluded,foreign
+
+def chunks(values,n=12):
+    return tuple(','.join(map(str,values[i:i+n])) for i in range(0,len(values),n))
+
+def intent(version,identity,peer,endpoint,scopes,protected,*,fasttrack=None,other_marking=False):
+    need(version in (6,7),'VERSION')
+    need(isinstance(identity,str) and re.fullmatch('[a-f0-9]{12,64}',identity),'IDENTITY')
+    peer=str(ip.IPv4Address(peer));tag='g8125-'+hashlib.sha256((str(version)+':'+identity).encode()).hexdigest()[:12]
+    need(0<len(scopes)<=64 and all(name(dev) and ip.IPv4Network(src).prefixlen>0 for dev,src in scopes),'SOURCE_SCOPE')
+    need(len(set(scopes))==len(scopes),'SOURCE_DUPLICATE')
+    if fasttrack is not None:
+        need(version==7 and not other_marking,'FOREIGN_CONNECTION_MARK_FASTTRACK_REVIEW')
+        need(fasttrack.get('connection-mark','')=='no-mark' or fasttrack.get('connection-mark','').startswith('!g47-'),'FASTTRACK_REVIEW')
+    cuts=tuple(str(n) for n in exclusions(endpoint, foreign_routes=protected))
+    allowed=subtract(('0.0.0.0/0',),cuts)
+    need(0<len(allowed)<=2048,'PROTECTED_COVERAGE_LIMIT')
+    lst=tag+'-admit'
+    iface=WG if version==7 else PPP
+    resources=[]
+    if version==7:resources.append(('TABLE',{'name':tag,'fib':'true'}))
+    route={'dst-address':'0.0.0.0/0','gateway':iface,'comment':tag+'-route','disabled':'true'}
+    route['routing-table' if version==7 else 'routing-mark']=tag
+    resources.append(('ROUTE',route))
+    for dev,src in scopes:
+        suffix=hashlib.sha256((dev+'\0'+src).encode()).hexdigest()[:12]
+        common={'chain':'prerouting','in-interface':dev,'src-address':src,'dst-address-type':'!local','disabled':'true'}
+        for proto in PROTOCOLS:
+            for i,ports in enumerate(chunks(PORTS)):
+                resources.append(('MANGLE',dict(common,action='mark-connection',protocol=proto,
+                    **{'connection-state':'new','connection-mark':'no-mark','new-connection-mark':tag,
+                       'dst-address-list':lst,'dst-port':ports,'passthrough':'true',
+                       'comment':f'{tag}-conn-{suffix}-{proto}-{i}'})))
+            resources.append(('MANGLE',dict(common,action='mark-routing',protocol=proto,
+                **{'connection-mark':tag,'new-routing-mark':tag,'passthrough':'false',
+                   'comment':f'{tag}-route-{suffix}-{proto}'})))
+    if version==7:
+        for proto in PROTOCOLS:
+            resources.append(('NAT',{'chain':'srcnat','action':'src-nat','out-interface':WG,
+                'connection-mark':tag,'protocol':proto,'to-addresses':peer,'comment':tag+'-nat-'+proto,'disabled':'true'}))
+    need(len({(k,r.get('comment',r.get('name'))) for k,r in resources})==len(resources),'RESOURCE_COLLISION')
+    return {'resources':resources,'timed_static_admission_prefixes':allowed,'protected_networks':cuts,
+            'lease_list':lst,'separate_mark':tag,'wg_allowed_address_change_required':version==7,
+            'fasttrack_change_required':fasttrack is not None and fasttrack.get('connection-mark')!='no-mark',
+            'existing_prefix_path_unchanged':True,'execute':False}
+
+def summary(plan):
+    return {'candidate_resources':len(plan['resources']),
+            'mangle_rules':sum(k=='MANGLE' for k,_ in plan['resources']),
+            'protected_networks':len(plan['protected_networks']),
+            'static_admission_prefixes':len(plan['timed_static_admission_prefixes']),
+            'wg_allowed_address_change_required':plan['wg_allowed_address_change_required'],
+            'fasttrack_change_required':plan['fasttrack_change_required'],
+            'execute':False}
