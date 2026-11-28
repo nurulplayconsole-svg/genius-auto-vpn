@@ -1,8 +1,8 @@
 # R81.25: exact dynamic IPv4 destination-port policy — qualification only
 
 Requested additive match: TCP and UDP destination ports
-587, 1883, 2197, 3478, 3479, 3480, 3482, 3484, 4244, 5222, 5223, 5228, 5229, 5230, 5242, 5349, 7777, 8080, 8199, 8222, 8443, 27526, 34784, 40003, 40012, 45395, 50318, 59234.
-40 supplied entries deduplicated to 28 exact ports; all prior 11 retained.
+587, 1883, 2197, 3478, 3479, 3480, 3482, 3484, 4244, 5222, 5223, 5228, 5229, 5230, 5242, 5349, 7777, 8080, 8199, 8222, 8443, 27526, 34784, 40002, 40003, 40007, 40012, 45395, 50318, 59234.
+42 supplied entries deduplicated to 30 exact ports; all prior ports retained.
 Ports 80 and 443 are not added by this port selector (existing feed routing
 may still select their destination IPs).
 The application is irrelevant. Existing eligible feed destinations remain
