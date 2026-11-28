@@ -26,7 +26,7 @@ def main():
     f.check_clean({},manifest)
     with auth.session() as gh:
         cfg,files,counts,stamp,age,pub,commit=auth.recover(gh)
-        p=f.probe(private.validate(cfg))
+        p=f.probe(private.validate(cfg),plan_only=a.plan)
         f.check_clean(p,manifest)
         f.say('R81_SNAPSHOT_PUBLISHED_UTC='+stamp)
         f.say('R81_SNAPSHOT_AGE_SECONDS='+str(age))
@@ -45,6 +45,10 @@ def main():
             plan.pop('entries')
             f.say('R81_TARGET_RESTORE_PLAN='+json.dumps(plan,sort_keys=True))
             if a.plan:
+                f.say('R81_TARGET_PLAN_DNS_VALIDATION=DEFERRED_TO_APPLY')
+                f.say('R81_TARGET_PLAN_LIVE_FEED_VALIDATION=DEFERRED_TO_APPLY')
+                f.say('R81_TARGET_PLAN_PRODUCTION_READY=NO')
+                f.say('R81_TARGET_SERVICE_ACTIVATION=NO')
                 f.say('RESULT=R81_INDEPENDENT_TARGET_PLAN_PASS')
                 return
             f.require(gh.head(auth.DATA)==commit,'BACKUP_SOURCE_ADVANCED')

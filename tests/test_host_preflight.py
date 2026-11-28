@@ -72,6 +72,38 @@ class HostPreflightTest(unittest.TestCase):
         self.assertEqual(self.run_data(defaults=defaults, addresses=addresses)["endpoint_status"],
                          "PUBLIC_IP_MATCH")
 
+    def test_plan_uses_independently_observed_target_not_source_dns(self):
+        for answers in ([], ["8.8.4.4"], ["8.8.4.4", "8.8.8.8"]):
+            with self.subTest(answers=answers):
+                result = self.run_data(dns_answers=answers, observed_public="9.9.9.9", plan_only=True)
+                self.assertEqual(result["public_ipv4"], "9.9.9.9")
+                self.assertEqual(result["endpoint_status"], "PLAN_DNS_DEFERRED")
+                self.assertEqual(result["mode"], "READ_ONLY_RECOVERY_PLAN")
+                self.assertFalse(result["production_ready"])
+
+    def test_plan_direct_public_wan(self):
+        addresses = [{"ifname": "enp1s0", "addr_info": [
+            {"family":"inet", "scope":"global", "local":"9.9.9.9"}]}]
+        defaults = [{"dst":"default", "dev":"enp1s0", "gateway":"9.9.9.1"}]
+        result = self.run_data(defaults=defaults, addresses=addresses, dns_answers=[], plan_only=True)
+        self.assertEqual(result["public_ipv4"], "9.9.9.9")
+        self.assertFalse(result["production_ready"])
+
+    def test_plan_nat_without_independent_evidence_rejected(self):
+        with self.assertRaisesRegex(PreflightError, "PLAN_PUBLIC_IP_UNVERIFIED"):
+            self.run_data(plan_only=True)
+        for bad in ("10.9.0.9", "127.0.0.1", "224.0.0.1", "203.0.113.1"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(PreflightError, "PLAN_PUBLIC_IP_UNVERIFIED"):
+                self.run_data(plan_only=True, observed_public=bad)
+
+    def test_plan_retains_host_safety_checks(self):
+        for changes, reason in (({"occupied_paths":["/opt/example"]}, "EXISTING_DEPLOYMENT"),
+                                ({"routes":[{"dst":"10.253.246.0/24"}]}, "POOL_COLLISION"),
+                                ({"listeners":[("udp",1701)]}, "PORT_IN_USE"),
+                                ({"os_release":{"ID":"debian","VERSION_ID":"12"}}, "UNSUPPORTED_OS")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(PreflightError, reason):
+                self.run_data(plan_only=True, observed_public="9.9.9.9", **changes)
+
     def test_ss_parser(self):
         self.assertEqual(parse_listeners("udp UNCONN 0 0 0.0.0.0:1701 0.0.0.0:*\ntcp LISTEN 0 128 [::]:443 [::]:*"),
                          [("udp", 1701), ("tcp", 443)])

@@ -52,12 +52,15 @@ def network(value):
 
 
 def host_settings(defaults, addresses, dns_answers, routes, listeners,
-                  os_release, occupied_paths=(), observed_public=None):
+                  os_release, occupied_paths=(), observed_public=None, *, plan_only=False):
     """Pure validation. No subprocesses and no side effects.
 
     observed_public must have been verified through an independent source
     (e.g. authorized provider metadata). DNS alone cannot establish NAT
     ownership and cannot substitute for an external reachability test.
+    In plan-only mode derive the target address independently of production
+    DNS, and explicitly defer the domain binding check; never infer a NAT
+    target from a DNS record that may point to the running source.
     """
     require(os_release.get("ID") == "ubuntu" and
             os_release.get("VERSION_ID") in SUPPORTED_OS, "UNSUPPORTED_OS")
@@ -90,18 +93,24 @@ def host_settings(defaults, addresses, dns_answers, routes, listeners,
         local = candidates[0]
     require(not (local.is_loopback or local.is_link_local or local.is_multicast
                  or local.is_unspecified), "INVALID_WAN_SOURCE")
-    answers = {ipv4(ip) for ip in dns_answers}
-    require(len(answers) == 1, "DOMAIN_REQUIRES_SINGLE_IPV4")
-    public = next(iter(answers))
-    require(public.is_global and not public.is_multicast, "DOMAIN_NOT_PUBLIC_IPV4")
-    if observed_public is not None:
-        require(public == ipv4(observed_public), "DOMAIN_POINTS_ELSEWHERE")
-        endpoint_status = "PUBLIC_IP_MATCH"
-    elif local.is_global:
-        require(public == local, "DOMAIN_POINTS_ELSEWHERE")
-        endpoint_status = "PUBLIC_IP_MATCH"
+    if plan_only:
+        public = ipv4(observed_public) if observed_public is not None else local
+        require(public.is_global and not public.is_multicast,
+                "PLAN_PUBLIC_IP_UNVERIFIED")
+        endpoint_status = "PLAN_DNS_DEFERRED"
     else:
-        endpoint_status = "NAT_PUBLIC_IP_UNVERIFIED"
+        answers = {ipv4(ip) for ip in dns_answers}
+        require(len(answers) == 1, "DOMAIN_REQUIRES_SINGLE_IPV4")
+        public = next(iter(answers))
+        require(public.is_global and not public.is_multicast, "DOMAIN_NOT_PUBLIC_IPV4")
+        if observed_public is not None:
+            require(public == ipv4(observed_public), "DOMAIN_POINTS_ELSEWHERE")
+            endpoint_status = "PUBLIC_IP_MATCH"
+        elif local.is_global:
+            require(public == local, "DOMAIN_POINTS_ELSEWHERE")
+            endpoint_status = "PUBLIC_IP_MATCH"
+        else:
+            endpoint_status = "NAT_PUBLIC_IP_UNVERIFIED"
     for row in routes:
         dst = row.get("dst", "default")
         if dst == "default":
@@ -124,7 +133,8 @@ def host_settings(defaults, addresses, dns_answers, routes, listeners,
             "public_udp_1701_51826_reachability", "certificate_issue",
             "all_three_feed_sources", "isolated_fastpath_qualification",
         ],
-        "mode": "READ_ONLY_PREFLIGHT", "production_ready": False,
+        "mode": "READ_ONLY_RECOVERY_PLAN" if plan_only else "READ_ONLY_PREFLIGHT",
+        "production_ready": False,
     }
 
 
@@ -163,11 +173,13 @@ def cmd(*args):
         raise PreflightError("HOST_PROBE_FAILED:" + args[0]) from None
 
 
-def probe(observed_public=None):
-    try:
-        dns = {a[4][0] for a in socket.getaddrinfo(DOMAIN, None, socket.AF_INET)}
-    except OSError:
-        raise PreflightError("DOMAIN_DNS_FAILED") from None
+def probe(observed_public=None, *, plan_only=False):
+    dns = set()
+    if not plan_only:
+        try:
+            dns = {a[4][0] for a in socket.getaddrinfo(DOMAIN, None, socket.AF_INET)}
+        except OSError:
+            raise PreflightError("DOMAIN_DNS_FAILED") from None
     return host_settings(
         json.loads(cmd("ip", "-j", "-4", "route", "show", "default")),
         json.loads(cmd("ip", "-j", "-4", "address", "show")),
@@ -177,6 +189,7 @@ def probe(observed_public=None):
         os_values(Path("/etc/os-release").read_text()),
         [p for p in BLOCKING_PATHS if os.path.lexists(p)],
         observed_public=observed_public,
+        plan_only=plan_only,
     )
 
 

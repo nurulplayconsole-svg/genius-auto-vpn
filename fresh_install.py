@@ -124,10 +124,18 @@ def private_settings(args):
     return config
 
 
-def probe(config):
+def probe(config, *, plan_only=False):
     try:public=private.metadata("instance/network-interfaces/0/access-configs/0/external-ip",128).decode().strip()
     except Exception:public=None
-    p=h.probe(observed_public=public)
+    p=h.probe(observed_public=public,plan_only=plan_only)
+    if plan_only:
+        require(p["endpoint_status"]=="PLAN_DNS_DEFERRED" and not p["production_ready"],"PLAN_MODE_REQUIRED")
+        # Render/validate the existing feed URL, but do not require or contact
+        # any live feed or production DNS for a recovery-only rehearsal.
+        p["collector_url"]=render.collector_url(config["collector_url"],p["public_ipv4"])
+        p["collector_mode"]=config.get("collector_mode","https")
+        require(p.get("wan_gateway"),"DEFAULT_GATEWAY_REQUIRED")
+        return p
     require(p["endpoint_status"]=="PUBLIC_IP_MATCH","PUBLIC_IP_UNVERIFIED")
     # No IPv6 listener is deployed: do not issue a certificate with a stray AAAA.
     import socket

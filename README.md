@@ -211,3 +211,26 @@ restart. New enrollment commands retain the 2500-character panel limit.
 Source state backup must be refreshed and checked after the v7 journal
 migration. Source domain/HTTPS without a port and independent collector producer
 are separate checks; actual target installation and migration are unqualified.
+
+## R81.18: recovery planning before DNS cutover
+
+The owner-authorized `--plan` flow can now rehearse snapshot recovery and
+temporary payload rendering on a clean Ubuntu 24.04 VPS without changing or
+resolving the production BGP DNS record. It derives the target public address
+from verified provider metadata (existing GCE method) or a directly assigned
+public WAN IPv4. Unsupported NAT without independently verified public IPv4
+still fails closed. Existing host, route, port, restore and manifest checks
+remain in effect. An authorized GitHub device session and encrypted recovery
+handoff are still required. The bootstrap installs its prerequisite packages
+on the test host; no production tunnel, routing service, backup publisher or
+perimeter is activated by planning. Temporary rendered state is discarded.
+
+`R81_INDEPENDENT_TARGET_PLAN_PASS` proves the explicitly scoped recovery
+plan only. The output reports production DNS and live-source validation as
+deferred, and production readiness and service activation as `NO`. The
+configured feed URL is still validated and preserved, but the plan makes no
+live feed DNS request. `--apply` retains the existing DNS/IP/AAAA and feed
+checks and source-offline confirmation. This change does not modify any
+Collector producer, endpoint, DNS, source registry, live router, or source VPS.
+Real target qualification and approved cutover are still required; no source
+cloud resource should be deleted based on a plan result.
