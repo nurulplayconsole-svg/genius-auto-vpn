@@ -348,3 +348,40 @@ contract are **candidate code, not yet tested on a real shared VPS**.
 No target VPS or host-side ingress integration has been provided, so a
 read-only audit/review is not a claim that installation is immediately
 possible, and no production-ready result is expected until live qualification.
+
+## R81.22 — source acceptance and isolated shared-ingress rehearsal
+
+R81.21 remains an unqualified target install candidate. R81.22 does not
+install or migrate the new VPS. `shared_ingress81.py --wan ... --host-local
+... --subnet ...` only renders an explicitly scoped shared-host NAT fragment
+and HTTP-01/SNI integration fragments; validate actual ports, address,
+subnet, host/foreign firewall, persistent namespace service and provider
+ingress before applying anything. The source's existing routing/Nginx
+configuration is not changed.
+
+`source_acceptance81.py` is read-only on the current old source: it checks
+trusted BGP HTTPS and renewal timer, current 4 v7 + 2 v6 telemetry (actual
+VPN/API/sync/firewall and gate), exact current source policy/version and
+existing directional FastTrack ownership/readback/counters. It emits
+aggregate status rather than secrets, raw router rows or packet captures.
+A flow-add rule counter is not an offload throughput measurement.
+
+`r8122_lab.py` is a separate real-kernel rehearsal on the same old VPS:
+only randomly named, isolated lab namespaces with temporary synthetic
+certificates, ports and benchmark/private IPs. It uses actual nginx SNI
+and PROXY-protocol/TLS, validates both BGP and synthetic foreign HTTPS
+and HTTP-01, verifies UDP 1701/51826 DNAT alongside unrelated UDP 51824,
+and checks the independently simulated firewall remains unchanged. It
+then runs the exact staged target WireGuard and L2TP directional
+FastTrack probes, using only synthetic tunnel credentials, genuine
+TCP/UDP echo, admission expiry/revocation/withdrawal and management
+fencing. No live host firewall changes, router mutations, certbot
+renewal/issuance, service restarts or backup publications. Existing
+production source health is checked independently; lab success is not
+new VPS qualification. Coexistence installer FastTrack remains disabled
+until separately qualified on the actual target network/kernel.
+
+Do not run the deployment installer on the current source. Do not activate
+both hosts with duplicate identities. Actual target delivery, provisioning,
+HTTPS CA, router reconnect and target FastTrack remain deferred until a new
+VPS is available.

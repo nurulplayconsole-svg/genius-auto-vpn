@@ -27,12 +27,14 @@ def shape(lab,table):
         out.append(row)
     return out
 
-def exact_v6():
-    sys.path.insert(0,R70)
-    import fleet as f
+def exact_v6(guard=None):
+    if guard is None:
+        sys.path.insert(0,R70)
+        import fleet as f
+        guard=f.GUARD
     with q.Lab('l2tp') as lab:
         lab.setup()
-        lab.nft(f.GUARD)
+        lab.nft(guard)
         dev,peer=lab.ppp()
         lab.nft(fresh.perimeter_text(q.WAN))
         lab.nft(draft(6,dev))
@@ -74,9 +76,12 @@ def exact_v6():
                 q.emit('R76_V6_MANAGEMENT_WITH_'+name.upper()+'_CLOSED','PASS')
         q.emit('R76_V6_EXACT_GATE','PASS')
 
-def exact_v7():
-    sys.path.insert(0,R55)
-    from production_host import create_batch
+def exact_v7(guard=None,batch=None):
+    if guard is None or batch is None:
+        sys.path.insert(0,R55)
+        from production_host import create_batch
+        guard=Path('/opt/genius-auto-vpn-r8/guard.nft').read_text()
+        batch=create_batch()
     with q.Lab('wireguard') as lab:
         lab.setup()
         old,peer=lab.wireguard()
@@ -86,9 +91,9 @@ def exact_v7():
             lab.ip(role,'link','set','g-auto-v7','up')
         lab.ip('router','route','replace','198.18.10.0/24','dev','g-auto-v7')
         lab.ip('edge','route','replace',peer+'/32','dev','g-auto-v7')
-        lab.nft(Path('/opt/genius-auto-vpn-r8/guard.nft').read_text())
+        lab.nft(guard)
         lab.nft(fresh.perimeter_text(q.WAN))
-        lab.nft(create_batch())
+        lab.nft(batch)
         lab.nft(f"""add counter inet {V7} r76_probe_out
 add counter inet {V7} r76_probe_back
 add chain inet {V7} r76_probe {{ type filter hook forward priority 80; policy accept; }}
@@ -142,9 +147,11 @@ print('NEW_CONNECTIONS_DENIED')
         q.emit('R76_V7_LOCAL_MANAGEMENT_WHILE_UNARMED','PASS')
         q.emit('R76_V7_EXACT_GATE','PASS')
 
-def qualify(wan):
+def qualify(wan, *, v7_guard=None, v7_batch=None, v6_guard=None):
     q.need(wan not in ('uplink','underlay','labwg','g-auto-v7'),'LAB_WAN_COLLISION')
+    supplied=[x is not None for x in (v7_guard,v7_batch,v6_guard)]
+    q.need(all(supplied) or not any(supplied),'PARTIAL_LAB_RUNTIME_OVERRIDE')
     q.WAN=wan
-    exact_v7()
-    exact_v6()
+    exact_v7(v7_guard,v7_batch)
+    exact_v6(v6_guard)
     print('R81_ISOLATED_FASTPATH_QUALIFICATION=PASS',flush=True)
