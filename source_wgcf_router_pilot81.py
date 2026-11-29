@@ -66,8 +66,8 @@ def cmd(path,op,fields):
     return [path+op,*['='+k+'='+v for k,v in fields.items()]]
 class FetchRejected(ValueError):
     """Classified router reply; never carries raw router text or credentials."""
-    def __init__(self,reason,category=None):
-        self.reason=reason;self.category=category
+    def __init__(self,reason,category=None,detail=None):
+        self.reason=reason;self.category=category;self.detail=detail
         super().__init__(reason)
 def classify_fetch_trap(sentence):
     data={}
@@ -87,13 +87,23 @@ def classify_fetch_trap(sentence):
         if 'address' in msg and 'src-address' not in msg:reason='FETCH_ADDRESS_ARGUMENT'
         elif 'as-value' in msg:reason='FETCH_AS_VALUE_ARGUMENT'
         else:reason='FETCH_ARGUMENT'
-    elif any(x in msg for x in ('connection refused','connection reset','connect failed','could not connect','connection timeout','timed out','timeout','no route','network unreachable','host unreachable','could not resolve','not resolved','failure: resolving')):reason='FETCH_NETWORK'
+    elif any(x in msg for x in ('connection refused','connection reset','connect failed','could not connect','connection timeout','timed out','timeout','no route','network unreachable','host unreachable','could not resolve','not resolved','failure: resolving','cannot assign requested address','could not bind','bind failed','connection closed')):reason='FETCH_NETWORK'
     elif re.search(r'\b(?:status|http error|http code)\s*[:=]?\s*[1-5][0-9]{2}\b',msg):reason='FETCH_HTTP_STATUS'
     elif 'redirect' in msg:reason='FETCH_REDIRECT'
     elif 'cannot open' in msg or 'file' in msg:reason='FETCH_OUTPUT_REJECTED'
     elif 'failure' in msg:reason='FETCH_OPERATION_FAILED'
     else:reason='FETCH_API_REJECTED'
-    return FetchRejected(reason,category)
+    detail=None
+    if reason=='FETCH_NETWORK':
+        for label,phrases in (
+            ('NO_ROUTE',('no route','network unreachable','host unreachable')),
+            ('SOURCE_BIND',('cannot assign requested address','could not bind','bind failed')),
+            ('NAME_RESOLUTION',('could not resolve','not resolved','failure: resolving')),
+            ('REFUSED',('connection refused',)),('RESET',('connection reset',)),
+            ('TIMEOUT',('timeout','timed out')),('CLOSED',('connection closed',)),
+            ('CONNECT_FAILED',('connect failed','could not connect'))):
+            if any(x in msg for x in phrases):detail=label;break
+    return FetchRejected(reason,category,detail)
 def exchange(s,words):
     # Responses to /tool/fetch may carry output in !done rather than !re.
     # No arbitrary remote text or credentials are included in diagnostics.
@@ -120,7 +130,7 @@ def exchange(s,words):
         need(kind in ('!re','!done'),'API_RESPONSE')
         if kind=='!done':
             if fetch_trap is not None:
-                emit('FETCH_TRAP',{'reason':fetch_trap.reason,'category':fetch_trap.category})
+                emit('FETCH_TRAP',dict(reason=fetch_trap.reason,category=fetch_trap.category,**({'network_detail':fetch_trap.detail} if fetch_trap.detail else {})))
                 raise fetch_trap
             need(not trap,'API_REJECTED')
         row={}
@@ -130,7 +140,7 @@ def exchange(s,words):
             row[k]=v
         if kind=='!done':
             need(not (words[0]=='/login' and 'ret' in row),'API_LEGACY_LOGIN')
-            if (words[0]=='/tool/fetch' or words[0].endswith('/add')) and row:rows.append(row)
+            if (words[0] in ('/tool/fetch','/ping') or words[0].endswith('/add')) and row:rows.append(row)
             return rows
         need(not trap and len(rows)<8192,'API_RESPONSE')
         rows.append(row)
@@ -336,7 +346,7 @@ def cleanup(j,journal,binding,reader,call):
     for a in items:need(query_object(reader,a) is None,'CLEANUP_REMAINING')
     journal.path.unlink()
     emit('CLEANUP',{'removed':removed,'remaining':0,'router':NAME})
-def fetch(call,table,source):
+def fetch(call,table,source,measure=None):
     need(re.fullmatch('g81wp[0-9a-f]{8}v',table) and str(ipaddress.IPv4Address(source))==source,'FETCH_SCOPE')
     # RouterOS documents output=user together with as-value. Use bounded
     # idle-timeout instead of duration (a read-only field on newer builds).
@@ -346,21 +356,30 @@ def fetch(call,table,source):
     variants=[('VRF_AS_VALUE','@'+table,True),
               ('VRF_API_VALUES','@'+table,False),
               ('EXPLICIT_VRF_ADDRESS',DEST+'@'+table,False)]
-    i=0
+    i=0;seen=set()
     while True:
+        need(i not in seen,'FETCH_RETRY_LOOP');seen.add(i)
         label,addr,as_value=variants[i]
         args=['/tool/fetch','=url=https://'+DEST+'/cdn-cgi/trace','=address='+addr,
               '=src-address='+source,'=check-certificate=yes-without-crl','=output=user',
               '=http-max-redirect-count=0','=idle-timeout=10s']
         if as_value:args.append('=as-value=')
         emit('FETCH_ATTEMPT',{'syntax':label,'tls_check':True,'vrf_bound':True,'redirects':0})
+        before=measure() if measure else None
         try:
             result=call(args)
-            break
         except FetchRejected as e:
-            if e.reason=='FETCH_ADDRESS_ARGUMENT' and i<2:i=2
+            if measure:packet_delta('FETCH_PACKET_DELTA',label,before,measure(),e.reason)
+            # A network trap can be caused by the @VRF + URL path. Try
+            # exactly one fully specified destination@VRF, with identical
+            # source/TLS/redirect limits, never an unbound main-table fetch.
+            if e.reason=='FETCH_ADDRESS_ARGUMENT' and 2 not in seen:i=2
             elif e.reason in ('FETCH_AS_VALUE_ARGUMENT','FETCH_ARGUMENT') and i==0:i=1
+            elif e.reason=='FETCH_NETWORK' and measure and 2 not in seen:i=2
             else:raise
+        else:
+            if measure:packet_delta('FETCH_PACKET_DELTA',label,before,measure(),'RESPONSE')
+            break
     emit('FETCH_RESPONSE',{'rows':len(result),'finished':any(r.get('status')=='finished' for r in result),
           'data_lengths':[len(r['data']) for r in result if 'data' in r],
           'http_codes':[r['code'] for r in result if re.fullmatch('[1-5][0-9]{2}',r.get('code',''))]})
@@ -370,6 +389,46 @@ def fetch(call,table,source):
     trace=dict(l.split('=',1) for l in data[0].splitlines() if '=' in l)
     need(trace.get('warp') in ('on','plus') and ipaddress.IPv4Address(trace.get('ip','')).is_global,'CLOUDFLARE_TRACE_NOT_WARP')
     return True
+def packet_delta(label,probe,before,after,result):
+    rx,tx=after[0]-before[0],after[1]-before[1]
+    need(rx>=0 and tx>=0,'PEER_COUNTER_RESET')
+    emit(label,{'probe':probe,'rx_bytes':rx,'tx_bytes':tx,'result':result,
+          'handshake_or_keepalive_may_contribute':True})
+    return rx,tx
+def ping_probe(call,table,source,measure):
+    need(re.fullmatch('g81wp[0-9a-f]{8}v',table) and str(ipaddress.IPv4Address(source))==source,'PING_SCOPE')
+    # The ping is explicitly VRF-bound, just like the TLS request.
+    # A RouterOS permission rejection is not a packet loss observation.
+    before=measure()
+    try:
+        result=call(['/ping','=address='+DEST,'=vrf='+table,'=src-address='+source,
+                     '=count=2','=interval=1s'])
+    except ValueError as e:
+        if str(e)!='API_REJECTED':raise
+        packet_delta('PING_PACKET_DELTA','ICMP_VRF',before,measure(),'API_REJECTED')
+        emit('PING_RESULT',{'status':'API_REJECTED','replies':None})
+        return None
+    statuses={}
+    replies=set()
+    for r in result:
+        status=r.get('status','').lower()
+        if r.get('host')==DEST and not status and r.get('time') and r.get('seq') in ('0','1'):
+            replies.add(r["seq"])
+        if status:
+            label=('TIMEOUT' if 'timeout' in status else
+                   'UNREACHABLE' if 'unreachable' in status or 'no route' in status else
+                   'FILTERED' if 'filtered' in status or 'prohibited' in status else 'OTHER')
+            statuses[label]=statuses.get(label,0)+1
+    # RouterOS API provides cumulative counts on probe rows; require
+    # actual matching echo rows, not merely a count or a tunnel handshake.
+    sent=[int(r['sent']) for r in result if r.get('sent') in ('0','1','2')]
+    reported=[int(r['received']) for r in result if r.get('received') in ('0','1','2')]
+    packet_delta('PING_PACKET_DELTA','ICMP_VRF',before,measure(),'RESPONSE')
+    confirmed=len(replies)
+    emit('PING_RESULT',{'status':'ECHO_REPLY' if confirmed else 'NO_ECHO_PROVEN',
+          'replies':confirmed,'sent_reported':max(sent,default=None),
+          'received_reported':max(reported,default=None),'statuses':statuses})
+    return confirmed
 def counter(r,k):
     try:return int(r.get(k,'0'))
     except ValueError:raise ValueError('PEER_COUNTER_FORMAT')
@@ -509,7 +568,7 @@ def job(version,peer,binding,base_journal,reader,call):
     j={'schema':1,'binding':binding,'peer':peer,'tag':tag,'items':items,'route_gateway_request':tag+'w@'+tag+'v'}
     journal.save(j)
     emit('PREFLIGHT',{'router':NAME,'wan_interface':wan,'isolated_vrf':True,'profile_reused':True,'customer_policy_edits':0})
-    result=False;stage='ADD'
+    result=False;stage='ADD';connection_interrupted=False
     try:
         for a in items:
             stage='ADD_'+('WG' if a['path']==WG else 'VRF' if a['path']==VRF else 'PEER' if a['path']==PEERS else 'ADDRESS' if a['path']==ADDR else 'ROUTE')
@@ -555,9 +614,17 @@ def job(version,peer,binding,base_journal,reader,call):
         q=query_object(reader,items[2])
         need(match(items[2],q) and fresh_peer(q,endpoint,port),'WARP_HANDSHAKE_NOT_FRESH')
         emit('HANDSHAKE',{'router':NAME,'wireguard':True,'outer_socket_vrf':'main','isolated_ipv4_route':True})
+        source=str(ipaddress.IPv4Interface(address).ip)
+        def measure():
+            r=query_object(reader,items[2])
+            need(match(items[2],r) and fresh_peer(r,endpoint,port),'PILOT_PEER_READBACK')
+            need(all(re.fullmatch(r'[0-9]+',r.get(k,'')) for k in ('rx','tx')),'PEER_COUNTER_FORMAT')
+            return counter(r,'rx'),counter(r,'tx')
+        stage='ICMP_VRF_PROBE'
+        ping_probe(call,tag+'v',source,measure)
         stage='TLS_TRACE'
-        rx,tx=counter(q,'rx'),counter(q,'tx')
-        fetch(call,tag+'v',str(ipaddress.IPv4Interface(address).ip))
+        rx,tx=measure()
+        fetch(call,tag+'v',source,measure=measure)
         active,_,post=route_state(reader,items,anchor,q)
         emit('ROUTE_DIAGNOSTIC',dict(post,phase='POST_TRACE'))
         need(active,'POST_TRACE_ROUTE_NOT_PROVEN')
@@ -567,11 +634,16 @@ def job(version,peer,binding,base_journal,reader,call):
         emit('PROOF',{'router':NAME,'cloudflare_warp_trace':True,'tls_validated':True,'wireguard_packet_delta':True,'customer_forwarding':False,'udp_stun_router_client':'NOT_TESTED','ipv6_router_client':'NOT_TESTED'})
         result=True
     except (TimeoutError,ConnectionError,OSError):
+        # A timed-out API sentence may still arrive afterwards. Never send
+        # cleanup commands on that ambiguous stream. run_v7 reconnects
+        # and resumes exact journal cleanup before any new probe.
+        connection_interrupted=True
         emit('STAGE_REVIEW',{'stage':stage,'reason':'API_CONNECTION_INTERRUPTED'})
+        raise
     except Exception as e:
         emit('STAGE_REVIEW',{'stage':stage,'reason':code(e)})
     finally:
-        cleanup(j,journal,binding,reader,call)
+        if not connection_interrupted:cleanup(j,journal,binding,reader,call)
     return result
 def main():
     if sys.argv[1:]==['--worker']:
