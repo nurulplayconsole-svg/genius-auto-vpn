@@ -924,6 +924,11 @@ def nv_validate(j,binding):
     expect=nv_plan(tag,w['public-key'],p['public-key'],a,p['endpoint-address'],int(p['endpoint-port']),int(w['listen-port']))
     for item,e in zip(items,expect):
         need(item.get('match')==e['match'] and type(item.get('attempted')) is bool and (item.get('id') is None or OID.fullmatch(item['id'])),'NV_JOURNAL_OBJECT')
+    baseline=j.get('foreign_order')
+    if baseline is not None:
+        need(type(baseline) is dict and set(baseline)=={FILTER,NAT},'NV_JOURNAL_ORDER')
+        for seq in baseline.values():
+            need(type(seq) is list and len(seq)<=8192 and all(isinstance(i,str) and OID.fullmatch(i) for i in seq) and len(seq)==len(set(seq)),'NV_JOURNAL_ORDER')
     return items
 
 def nv_object(reader,a):
@@ -933,7 +938,7 @@ def nv_object(reader,a):
     return exact.one(rows(reader,p,NV_FIELDS[p],['?'+k+'='+f[k]]),k,f[k])
 
 def nv_match(a,r):
-    if not r or not OID.fullmatch(r.get('.id','')) or (a.get('id') and a['id']!=r['.id']) or on(r.get('dynamic')):return False
+    if not r or not OID.fullmatch(r.get('.id','')) or (a.get('id') and a['id']!=r['.id']) or switch_set(r,'dynamic'):return False
     for k,v in a['match'].items():
         w=r.get(k)
         if k=='fib':ok=switch_set(r,'fib')
@@ -957,26 +962,92 @@ def nv_check(reader,a,active=True):
         need(not any(switch_set(r,k) for k in ('invalid','inactive','disabled')),'NV_OBJECT_INACTIVE')
     return r
 
+def nv_firewall_rows(reader,path):
+    need(path in (FILTER,NAT),'NV_FIREWALL_PATH')
+    # Include automatic rows explicitly; never rely on a static-only view
+    # when proving that a guard precedes every effective chain rule.
+    rs=rows(reader,path,NV_FIELDS[path],['=all='])
+    ids=[r.get('.id') for r in rs if not switch_set(r,'dynamic')]
+    need(all(OID.fullmatch(i or '') for i in ids) and len(set(ids))==len(ids),'NV_FIREWALL_IDS')
+    return rs
+
+def nv_effective(rs,chain):
+    # A proven dynamic passthrough is nonterminating; all other dynamic
+    # actions remain in readback and can block the trial.
+    return [r for r in rs if r.get('chain')==chain and not switch_set(r,'disabled')
+            and not (switch_set(r,'dynamic') and r.get('action')=='passthrough')]
+
 def nv_chain_first(reader,a):
-    rs=rows(reader,a['path'],NV_FIELDS[a['path']])
-    # Dynamic passthrough counter dummy is not an accepting or mutating rule.
-    first=next((r for r in rs if not on(r.get('dynamic'))),None)
+    chain=a['match']['chain']
+    first=next((r for r in nv_firewall_rows(reader,a['path']) if r.get('chain')==chain and not switch_set(r,'dynamic')),None)
     return first['.id'] if first else None
 
-def nv_guard_order(reader,items):
-    def safe_prefix(path,chain,owned):
-        rs=rows(reader,path,NV_FIELDS[path])
-        relevant=[r for r in rs if r.get('chain')==chain and not on(r.get('disabled'))]
-        real=[r for r in relevant if not (on(r.get('dynamic')) and r.get('action')=='passthrough')]
-        need(len(real)>=len(owned),'NV_FENCE_MISSING')
-        need({r.get('.id') for r in real[:len(owned)]}=={a['id'] for a in owned},'NV_FENCE_ORDER')
+def nv_foreign_order(reader,items):
+    return {p:[r['.id'] for r in nv_firewall_rows(reader,p)
+               if not switch_set(r,'dynamic') and r['.id'] not in {a['id'] for a in items if a['path']==p and a.get('id')}]
+            for p in (FILTER,NAT)}
+
+def nv_fence_groups(items):
+    return ((FILTER,'output',[items[3]]),(FILTER,'forward',items[4:6]),(NAT,'srcnat',[items[6]]))
+
+def nv_order_diag(path,chain,real,owned,phase):
+    ids={a['id'] for a in owned}
+    positions=[i for i,r in enumerate(real) if r.get('.id') in ids]
+    before=[r for r in real[:max(positions,default=-1)+1] if r.get('.id') not in ids]
+    # No customer comments, addresses, object IDs, or selectors in logs.
+    actions={'accept','drop','reject','jump','return','passthrough','fasttrack-connection','masquerade','src-nat','dst-nat','netmap','redirect','log'}
+    emit('NONVRF_FENCE_ORDER',{'menu':'filter' if path==FILTER else 'nat','chain':chain,'phase':phase,
+         'owned_positions':positions,'expected_owned':len(owned),'effective_rules':len(real),
+         'foreign_before':len(before),'dynamic_before':sum(switch_set(r,'dynamic') for r in before),
+         'before_actions':[r.get('action') if r.get('action') in actions else 'other' for r in before[:12]]})
+
+def nv_order_good(real,owned):
+    ids={a['id'] for a in owned}
+    return len(ids)==len(owned) and None not in ids and len(real)>=len(owned) and {r.get('.id') for r in real[:len(owned)]}==ids
+
+def nv_guard_stage(reader,call,items,baseline):
+    # May move ONLY exact newly journaled guards, before packet probing or
+    # IP assignment. Never move, disable, or change a pre-existing rule.
+    # Preserve order of all pre-existing static rules across both menus.
+    need(nv_foreign_order(reader,items)==baseline,'NV_FOREIGN_ORDER_DRIFT')
+    for path,chain,owned in nv_fence_groups(items):
         for a in owned:nv_check(reader,a)
-    safe_prefix(FILTER,'output',[items[3]])
-    safe_prefix(FILTER,'forward',items[4:6])
-    safe_prefix(NAT,'srcnat',[items[6]])
+        real=nv_effective(nv_firewall_rows(reader,path),chain)
+        nv_order_diag(path,chain,real,owned,'INITIAL')
+        if nv_order_good(real,owned):continue
+        ids={a['id'] for a in owned}
+        need(all(sum(r.get('.id')==a['id'] for r in real)==1 for a in owned),'NV_FENCE_MISSING')
+        anchor=next((r for r in real if r.get('.id') not in ids),None)
+        need(anchor is not None and not switch_set(anchor,'dynamic') and OID.fullmatch(anchor.get('.id','')),'NV_FENCE_DYNAMIC_OR_UNKNOWN_ANCHOR')
+        for a in owned:
+            current=nv_effective(nv_firewall_rows(reader,path),chain)
+            live_anchor=next((r for r in current if r.get('.id') not in ids),None)
+            need(live_anchor is not None and live_anchor.get('.id')==anchor['.id'] and not switch_set(live_anchor,'dynamic'),'NV_FENCE_ANCHOR_DRIFT')
+            nv_check(reader,a)
+            # Only source of move is the newly journaled exact object.
+            # The destination is an existing static same-chain anchor, whose
+            # own configuration and relative order are never changed.
+            if next(i for i,r in enumerate(current) if r.get('.id')==a['id']) > next(i for i,r in enumerate(current) if r.get('.id')==anchor['.id']):
+                call(cmd(path,'move',{'.id':a['id'],'destination':anchor['.id']}))
+                nv_check(reader,a)
+                need(nv_foreign_order(reader,items)==baseline,'NV_FOREIGN_ORDER_DRIFT')
+                emit('NONVRF_FENCE_MOVE',{'chain':chain,'owned_only':True,'foreign_order_unchanged':True})
+        real=nv_effective(nv_firewall_rows(reader,path),chain)
+        nv_order_diag(path,chain,real,owned,'AFTER_OWNED_MOVE')
+        need(nv_order_good(real,owned),'NV_FENCE_ORDER')
+    nv_guard_order(reader,items)
+    need(nv_foreign_order(reader,items)==baseline,'NV_FOREIGN_ORDER_DRIFT')
+
+def nv_guard_order(reader,items):
+    for path,chain,owned in nv_fence_groups(items):
+        real=nv_effective(nv_firewall_rows(reader,path),chain)
+        if not nv_order_good(real,owned):
+            nv_order_diag(path,chain,real,owned,'GUARD_REVIEW')
+            raise ValueError('NV_FENCE_ORDER')
+        for a in owned:nv_check(reader,a)
     for menu in ('mangle','raw','nat'):
-        rs=rows(reader,'/ip/firewall/'+menu+'/','chain,action,disabled')
-        need(not any(r.get('chain')=='output' and not on(r.get('disabled')) for r in rs),'NV_OUTPUT_POLICY_DRIFT')
+        rs=rows(reader,'/ip/firewall/'+menu+'/','chain,action,disabled',['=all='])
+        need(not any(r.get('chain')=='output' and not switch_set(r,'disabled') for r in rs),'NV_OUTPUT_POLICY_DRIFT')
 
 def nv_main_paths(reader,endpoint):
     routes=rows(reader,ROUTE,'dst-address,routing-table,active,disabled,immediate-gw,gateway')
@@ -1060,8 +1131,11 @@ def nv_cleanup(j,journal,binding,reader,call):
     wire=items[0]['match']['name'];table=items[1]['match']['name']
     for path in (ROUTE,'/routing/route/'):
         need(not any(r.get('routing-table')==table or any(wire in r.get(k,'') for k in ('gateway','immediate-gw')) for r in rows(reader,path,'routing-table,gateway,immediate-gw')),'NV_CLEANUP_ROUTE_REMAINING')
+    baseline=j.get('foreign_order')
+    same=None if baseline is None else nv_foreign_order(reader,items)==baseline
     journal.path.unlink()
-    emit('NONVRF_CLEANUP',{'router':NAME,'removed':removed,'remaining':0,'customer_rule_edits':0})
+    emit('NONVRF_CLEANUP',{'router':NAME,'removed':removed,'remaining':0,'customer_rule_edits':0,'foreign_static_order_unchanged':same})
+    need(same is not False,'NV_FOREIGN_ORDER_CHANGED_DURING_TRIAL')
 
 def nv_fetch(call,source,guard,measure):
     guard()
@@ -1098,7 +1172,8 @@ def nonvrf_job(version,peer,binding,base_journal,reader,call):
     listen=next(n for n in range(49152+secrets.randbelow(12000),65536) if str(n) not in used)
     tag='g81np'+secrets.token_hex(4);items=nv_plan(tag,pub(private),p['PublicKey'],address,endpoint,port,listen)
     need(not any(nv_object(reader,a) for a in items),'NV_COLLISION')
-    j={'schema':2,'route_mode':'NONVRF_POLICY','binding':binding,'peer':peer,'tag':tag,'items':items}
+    baseline=nv_foreign_order(reader,items)
+    j={'schema':2,'route_mode':'NONVRF_POLICY','binding':binding,'peer':peer,'tag':tag,'items':items,'foreign_order':baseline}
     nv_validate(j,binding);journal.save(j)
     emit('NONVRF_STAGE',{'router':NAME,'wan_interface':wan,'source_bound':True,'customer_forwarding':False,'upgrade_or_reboot':False,'planned_objects':len(items)})
     interrupted=False;stage='ADD';result=False
@@ -1118,7 +1193,9 @@ def nonvrf_job(version,peer,binding,base_journal,reader,call):
             r=nv_check(reader,a,active=False);a['id']=r['.id'];journal.save(j)
             if a['path']==WG:need(on(r.get('disabled')),'NV_WG_DISABLED')
             # The three filter rules and source NAT accept are installed before address addition.
-            if k==6:nv_guard_order(reader,items)
+            if k==6:
+                stage='GUARD_ORDER_BEFORE_ADDRESS'
+                nv_guard_stage(reader,call,items,baseline)
             if k==8:
                 # Enable the WG only after the fences, narrow addr and route
                 # exist; the routing rule is not installed until next step.
@@ -1132,6 +1209,7 @@ def nonvrf_job(version,peer,binding,base_journal,reader,call):
         else:raise ValueError('NV_HANDSHAKE_TIMEOUT')
         stage='GUARD'
         def guard():
+            need(nv_foreign_order(reader,items)==baseline,'NV_FOREIGN_ORDER_DRIFT')
             return nv_route_guard(reader,items,anchor,endpoint,port,main_paths)
         q=guard()
         emit('NONVRF_ROUTE_PROOF',{'router':NAME,'fib_active':True,'lookup_only':True,'output_fence':True,'forward_fences':True,'main_destination_unchanged':True,'handshake':True})
