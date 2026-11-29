@@ -127,7 +127,7 @@ def setup(lab,version):
  chain pre {{ type filter hook prerouting priority -150; policy accept;
 {matches}
  }}
- chain fwd {{ type filter hook forward priority -20; policy accept;
+ chain r81_forward {{ type filter hook forward priority -20; policy accept;
 {fences}
 {direct_counts}
 {vpn_counts}
