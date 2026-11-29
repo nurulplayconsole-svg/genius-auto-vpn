@@ -48,6 +48,7 @@ FEED_TIMER="genius-auto-vpn-r46-feed.timer"
 MONITOR="genius-auto-vpn-r18-monitor.timer"
 V6="genius-r70-l2tp.service"
 V6_SOCKET="genius-r70-v6.socket"
+V6_BROKER="genius-r70-v6.service"
 V6_REFRESH="genius-r70-refresh.timer"
 V6_MONITOR="genius-r70-monitor.timer"
 V6_ROUTE="genius-r71-route.timer"
@@ -440,6 +441,46 @@ def configure_tls(token,p):
     say("R81_TRUSTED_TLS=PASS")
 
 
+def broker_count(version):
+    # Exactly the same unprivileged local-socket calls as the panel.
+    # No names, keys, tunnel addresses or API credentials in output.
+    code={
+        7:"import broker_client as b;print(len(b.call({'op':'status'})['rows']))",
+        6:"import r61_ui as b;print(len(b.snapshot()['rows']))",
+    }[version]
+    raw=python_at("/opt/genius-auto-vpn-r5-admin",code,service=True)
+    require(re.fullmatch(rb"[0-9]{1,3}\n?",raw) is not None,"BROKER_INVALID_READBACK")
+    n=int(raw)
+    require(0<=n<=150,"BROKER_CAPACITY_READBACK")
+    return n
+
+
+def verify_enrollment_brokers(counts, *, attempts=3, recover_v6=False):
+    # A listening socket and an active process alone cannot prove enrollment
+    # readiness. The v7 creation path also reads the v6 namespace.
+    for version,unit,key in ((7,BROKER,"v7_reservations"),(6,V6_BROKER,"v6_reserved")):
+        n=None
+        for cycle in range(2 if version==6 and recover_v6 else 1):
+            if cycle:
+                # Restart only the owner-management broker, not xl2tpd, WG,
+                # routing workers, or the socket. No router writes.
+                cmd("systemctl","restart",V6_BROKER,timeout=40)
+                say("R81_V6_ENROLLMENT_BROKER_RELOADED")
+            for attempt in range(attempts):
+                try:
+                    n=broker_count(version)
+                    require(active(unit),"BROKER_PROCESS_NOT_ACTIVE")
+                    break
+                except (Review,OSError,ValueError,subprocess.TimeoutExpired):
+                    n=None
+                    if attempt+1<attempts:time.sleep(2)
+            if n is not None:break
+        require(n is not None,"V"+str(version)+"_ENROLLMENT_BROKER_UNAVAILABLE")
+        # A count mismatch is never repaired by generating or deleting peers.
+        require(n==counts[key],"V"+str(version)+"_ENROLLMENT_BROKER_COUNT_MISMATCH")
+        say("R81_V"+str(version)+"_ENROLLMENT_BROKER=PASS; ROUTERS="+str(n))
+
+
 def verify_empty(p):
     for unit in (PERIMETER,WG,BROKER,GATE,FEED_TIMER,MONITOR,V6,V6_SOCKET,V6_REFRESH,V6_MONITOR,V6_ROUTE,V7_ROUTE,BACK,HTTPS,TELEMETRY,PORT_MONITOR):
         require(active(unit),"UNIT_HEALTH_"+unit.upper().replace("-","_").replace(".","_"))
@@ -457,6 +498,7 @@ def verify_empty(p):
     else:raise Review("EMPTY_FLEET_HEALTH")
     out=cmd("curl","--noproxy","*","--fail","--silent","--show-error","--max-time","10","--resolve",f"{h.DOMAIN}:443:{p['local_ipv4']}","https://"+h.DOMAIN+"/login")
     require(b"password" in out.lower(),"PANEL_LOGIN_PAGE")
+    verify_enrollment_brokers({"v7_reservations":0,"v6_reserved":0},recover_v6=True)
     say("R81_EMPTY_FLEET_AND_PANEL=PASS")
 
 
@@ -512,9 +554,10 @@ def verify_restored_management(p,files):
     out=cmd("curl","--noproxy","*","--fail","--silent","--show-error","--max-time","10",
         "--resolve",f"{h.DOMAIN}:443:{check_ip}","https://"+h.DOMAIN+"/login")
     require(b"password" in out.lower(),"PANEL_LOGIN_PAGE")
+    verify_enrollment_brokers(counts,recover_v6=True)
     if p.get("coexist"):
         co.check_namespace(inside=True)
-        for unit in (V6,BROKER,BACK,HTTPS,TELEMETRY):
+        for unit in (V6,V6_BROKER,BROKER,BACK,HTTPS,TELEMETRY):
             pid=int(cmd("systemctl","show",unit,"-p","MainPID","--value").strip())
             require(pid>0 and co.identity(Path(f"/proc/{pid}/ns/net"))==co.identity(co.NETNS),
                     "COEXIST_WORKER_NAMESPACE_NOT_ATTESTED")
@@ -562,7 +605,7 @@ def apply(p,stage,owner,password,restore_files=None):
         if restoring:
             # Intentionally no customer routing, no gate socket, no recovery
             # timer. Qualification and explicit cutover are separate phases.
-            for unit in (WG,BROKER,V6,V6_SOCKET,V6_REFRESH,V6_MONITOR,FEED_TIMER,MONITOR,TELEMETRY,PORT_MONITOR,BACK):
+            for unit in (WG,BROKER,V6,V6_SOCKET,V6_BROKER,V6_REFRESH,V6_MONITOR,FEED_TIMER,MONITOR,TELEMETRY,PORT_MONITOR,BACK):
                 start(unit)
             configure_tls(token,p)
             verify_restored_management(p,restore_files)
@@ -573,7 +616,7 @@ def apply(p,stage,owner,password,restore_files=None):
             say("RESULT=R81_RESTORED_MANAGEMENT_CANDIDATE_PASS")
             return
         start(WG);start(BROKER);start(GATE);start(RECOVERY)
-        start(V6);start(V6_SOCKET);start(V6_REFRESH);start(V6_MONITOR)
+        start(V6);start(V6_SOCKET);start(V6_BROKER);start(V6_REFRESH);start(V6_MONITOR)
         start(FEED_TIMER);start(MONITOR)
         cmd("systemctl","start","genius-auto-vpn-r18-monitor.service")
         cmd("systemctl","start","genius-r71-route.service",timeout=240)
