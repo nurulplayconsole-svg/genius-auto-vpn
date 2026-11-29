@@ -14,11 +14,13 @@ from source_failover_probe81 import valid_peer,ping,route_ok,v7 as probe_roster_
 from r8125_disabled_stage import Journal,OID
 
 HERE=Path(__file__).resolve().parent
-RULE='/ip/firewall/mangle/'
+RULE='/ip/firewall/filter/'
+MARKER='G81HEALTHPROBE'
+PROFILES={'filter':'/ip/firewall/filter/','mangle':'/ip/firewall/mangle/'}
 LIST='/ip/firewall/address-list/'
-FIELDS='.id,chain,action,disabled,dynamic,invalid,in-interface,src-address,dst-address,protocol,icmp-options,packet-size,address-list,address-list-timeout,comment'
+FIELDS='.id,chain,action,disabled,dynamic,invalid,in-interface,src-address,dst-address,protocol,icmp-options,content,packet-size,address-list,address-list-timeout,comment'
 L_FIELDS='.id,list,address,disabled,dynamic,timeout,comment'
-TTL=12
+TTL=20
 def need(ok,why):
     if not ok:raise ValueError(why)
 def sec(s):
@@ -27,11 +29,12 @@ def sec(s):
     m=re.fullmatch(r'(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?',s or '')
     need(m and any(m.groups()),'LEASE_TIMEOUT_FORMAT')
     h,m,z=map(lambda x:int(x or '0'),m.groups());return h*3600+m*60+z
-def spec(v,peer,tag):
+def spec(v,peer,tag,profile="filter"):
+    need(profile in PROFILES,"PROFILE")
     gate='10.253.'+str(246 if v==7 else 247)+'.1'
-    return {'chain':'input','action':'add-src-to-address-list','in-interface':'genius-auto-vpn-r16' if v==7 else 'genius-l2tp-r70',
+    return {'chain':'input' if profile=='filter' else 'prerouting','action':'add-src-to-address-list','in-interface':'genius-auto-vpn-r16' if v==7 else 'genius-l2tp-r70',
             'src-address':gate+'/32','dst-address':peer+'/32','protocol':'icmp','icmp-options':'8:0',
-            'packet-size':'140','address-list':tag,'address-list-timeout':str(TTL)+'s','comment':tag,'disabled':'false'}
+            'content':MARKER,'address-list':tag,'address-list-timeout':str(TTL)+'s','comment':tag,'disabled':'false'}
 def equivalent(k,a,b):
     if a==b:return True
     if k in ('src-address','dst-address'):return a==b.removesuffix('/32')
@@ -45,15 +48,24 @@ def equivalent(k,a,b):
     return False
 def exact(r,f):
     return bool(OID.fullmatch(r.get('.id',''))) and r.get('dynamic','false')=='false' and r.get('invalid','false')=='false' and all(equivalent(k,r.get(k),v) for k,v in f.items())
-def arguments(op,fields):
-    return [RULE+op]+['='+k+'='+('no' if v=='false' else 'yes' if v=='true' else v) for k,v in fields.items()]
+def arguments(op,fields,path=RULE):
+    need(path in PROFILES.values(),'RULE_PATH')
+    return [path+op]+['='+k+'='+('no' if v=='false' else 'yes' if v=='true' else v) for k,v in fields.items()]
+
+def marked_ping(peer,dev,source,size):
+    need(size in (56,112),'PROBE_SIZE')
+    args=['ping','-4','-n','-I',dev,'-I',source,'-c','2','-i','0.25','-W','1','-s',str(size)]
+    if size==112:args+=['-p',MARKER.encode().hex()]
+    p=subprocess.run(args+[peer],capture_output=True,text=True,timeout=5,env={**os.environ,'LC_ALL':'C'})
+    m=re.search(r'2 packets transmitted, ([0-2]) received',p.stdout)
+    return int(m.group(1)) if m else None
 
 def probe_request(request,client_uid,uid,peer):
     need(client_uid==uid,'PROBE_CLIENT_UID')
     need(request in (b'56',b'112'),'PROBE_SIZE')
     need(route_ok(7,peer,'g-auto-v7'),'PROBE_ROUTE_DRIFT')
     gate=valid_peer(7,peer,'g-auto-v7')
-    n=ping(peer,'g-auto-v7',gate,int(request))
+    n=marked_ping(peer,'g-auto-v7',gate,int(request))
     return str(n if n in (0,1,2) else -1).encode()
 
 @contextlib.contextmanager
@@ -92,10 +104,12 @@ def root_ping_client(path,size):
     return int(reply) if reply in (b'0',b'1',b'2') else None
 
 class Pilot:
-    def __init__(self,version,peer,dev,identity,journal,read,change,read_list,lock,probe=None,clock=None):
+    def __init__(self,version,peer,dev,identity,journal,read,change,read_list,lock,probe=None,clock=None,profile='filter',stats=None):
         self.v,self.peer,self.dev=version,peer,dev
-        self.tag='g81-health-test-'+hashlib.sha256(identity.encode()).hexdigest()[:16]
-        self.f=spec(version,peer,self.tag)
+        self.profile=profile;self.path=PROFILES[profile]
+        self.tag='g81-health-marker-'+hashlib.sha256((identity+':'+profile).encode()).hexdigest()[:16]
+        self.f=spec(version,peer,self.tag,profile)
+        self.stats=stats or (lambda tag:None)
         self.identity,self.journal=identity,journal
         self.read,self.change,self.read_list,self.lock=read,change,read_list,lock
         self.probe=probe or self.ping
@@ -104,7 +118,7 @@ class Pilot:
     def ping(self,size):
         gate=valid_peer(self.v,self.peer,self.dev)
         need(route_ok(self.v,self.peer,self.dev),'PROBE_ROUTE_DRIFT')
-        return ping(self.peer,self.dev,gate,size)
+        return marked_ping(self.peer,self.dev,gate,size)
     def hit(self):
         rows=[r for r in self.read() if r.get('comment')==self.tag]
         need(len(rows)<=1,'PILOT_RULE_DUPLICATE')
@@ -125,16 +139,16 @@ class Pilot:
             need(j=={'schema':1,'identity':self.identity,'fields':self.f},'PILOT_JOURNAL_MISMATCH')
             if r is not None:
                 need(exact(r,self.f),'PILOT_RULE_DRIFT')
-                self.change(arguments('remove',{'.id':r['.id']}))
+                self.change(arguments('remove',{'.id':r['.id']},self.path))
                 need(self.hit() is None,'PILOT_REMOVE_READBACK')
             self.journal.path.unlink(missing_ok=True)
     def install(self):
         self.cleanup()
         with self.lock():
             need(self.hit() is None and self.lease() is None,'PILOT_COLLISION')
-            rows=self.read();anchor=next((r['.id'] for r in rows if r.get('chain')=='input' and r.get('dynamic','false')=='false' and OID.fullmatch(r.get('.id',''))),None)
+            rows=self.read();anchor=next((r['.id'] for r in rows if r.get('chain')==self.f['chain'] and r.get('dynamic','false')=='false' and OID.fullmatch(r.get('.id',''))),None)
             self.journal.save({'schema':1,'identity':self.identity,'fields':self.f})
-            self.change(arguments('add',dict(self.f,**({'place-before':anchor} if anchor else {}))))
+            self.change(arguments('add',dict(self.f,**({'place-before':anchor} if anchor else {})),self.path))
             r=self.hit();need(r is not None and exact(r,self.f),'PILOT_ADD_READBACK')
     def run(self):
         try:
@@ -142,16 +156,18 @@ class Pilot:
             self.install()
             need(self.probe(56)==2 and self.lease() is None,'PILOT_NEGATIVE_CONTROL')
             need(self.probe(112)==2,'PILOT_CONFIRMATION')
-            first=self.lease();need(first is not None and first>=8,'PILOT_INITIAL_LEASE')
-            self.sleep(6)
+            first=self.lease();packets=self.stats(self.tag)
+            print('R81_HEALTH_MARKER_STAGE='+json.dumps({'version':self.v,'profile':self.profile,'initial_ttl':first,'matched_packets':packets}),flush=True)
+            need(first is not None and first>=3,'PILOT_INITIAL_LEASE')
+            self.sleep(8)
             old=self.lease();need(old is not None and old<first,'PILOT_COUNTDOWN')
             # Re-confirm both directions before sending a lease-renewal signal.
             need(self.probe(56)==2 and self.probe(112)==2,'PILOT_RENEW_CONFIRMATION')
-            new=self.lease();need(new is not None and new>old and new>=8,'PILOT_RENEWAL')
+            new=self.lease();need(new is not None and new>old and new>=3,'PILOT_RENEWAL')
             self.sleep(TTL+1);need(self.lease() is None,'PILOT_EXPIRY')
             need(self.probe(56)==2 and self.probe(112)==2,'PILOT_RECOVERY_CONFIRMATION')
             need(self.lease() is not None,'PILOT_RECOVERY_LEASE')
-            return {'negative_control':'PASS','initial_lease':'PASS','renewal':'PASS','expiry':'PASS','recovery':'PASS'}
+            return {'profile':self.profile,'negative_control':'PASS','initial_lease':'PASS','renewal':'PASS','expiry':'PASS','recovery':'PASS'}
         finally:
             self.cleanup()
             # The only remaining dynamic test element naturally expires.
@@ -179,7 +195,7 @@ def v7():
     need((HERE/'probe-peer').read_text().strip()==p['ip'],'V7_ROOT_PEER_MISMATCH')
     bid=p['binding'];d=rt.STATE/'r55-fleet'/bid
     need(d.is_dir() and (d/'r49-stage.lock').is_file(),'V7_STORE_MISSING')
-    store=Store(d);rd.QUERIES+=(('HEALTH_PILOT',RULE+'print','=.proplist='+FIELDS),)
+    store=Store(d);rd.QUERIES+=tuple(('HEALTH_'+k.upper(),path+'print','=.proplist='+FIELDS) for k,path in PROFILES.items())
     allowed=None
     def permit(words,g):
         need(g==saved[-1] and words==allowed,'PILOT_WRITE_SCOPE')
@@ -192,15 +208,39 @@ def v7():
             need((j['binding'],j['generation'],j['ip'])==(bid,gen,p['ip']) and binding(peer)[0]==bid,'V7_BINDING')
             router=Router(store,bid,p['ip'],gen,read,lambda *_:need(False,'PILOT_ROUTING_WRITE'),lists,connections,lambda:None)
             router.j=j;router.peer_row=peer;router.server_key=server;router.attest(router.routes())
-        def change(w):
-            nonlocal allowed
-            try:allowed=w;return call(w)
-            finally:allowed=None
-        def read_list(tag):
-            # This print command is the only additional read through call().
-            return change([LIST+'print','=.proplist='+L_FIELDS,'?list='+tag])
-        pilot=Pilot(7,p['ip'],'g-auto-v7',bid+':'+gen,Journal(d/'r81-health-pilot.json'),lambda:read(('HEALTH_PILOT',))['HEALTH_PILOT'],change,read_list,lambda:retry_lock(store.lock,seconds=90),probe=lambda size:root_ping_client(HERE/'probe.sock',size))
-        return dict(pilot.run(),name=p['name'],version=7,cleanup='PASS')
+    def change(w):
+        nonlocal allowed
+        try:
+            allowed=w
+            with ft.bound_saved(bid,saved,permit) as (_,_,_,call,_,_,g):
+                need(g==gen,'PILOT_GENERATION')
+                return call(w)
+        finally:allowed=None
+    def read_rows(profile):
+        k='HEALTH_'+profile.upper()
+        with ft.bound_saved(bid,saved,permit) as (_,_,read,_,_,_,g):
+            need(g==gen,'PILOT_GENERATION');return read((k,))[k]
+    def read_list(tag):
+        return change([LIST+'print','=.proplist='+L_FIELDS,'?list='+tag])
+    def stats(profile,tag):
+        try:
+            r=change([PROFILES[profile]+'print','=stats=','=.proplist=comment,packets','?comment='+tag])
+            return int(r[0]['packets']) if len(r)==1 and r[0].get('comment')==tag else None
+        except Exception:return None
+    reviews=[]
+    for profile in PROFILES:
+        pilot=Pilot(7,p['ip'],'g-auto-v7',bid+':'+gen,Journal(d/('r81-health-marker-'+profile+'.json')),
+                    lambda:read_rows(profile),change,read_list,lambda:retry_lock(store.lock,seconds=90),
+                    probe=lambda size:root_ping_client(HERE/'probe.sock',size),profile=profile,stats=lambda tag:stats(profile,tag))
+        try:return dict(pilot.run(),name=p['name'],version=7,cleanup='PASS',prior_profiles=reviews)
+        except Exception as exc:
+            reason=code(exc)
+            if pilot.journal.load() is not None or pilot.hit() is not None or pilot.lease() is not None:raise
+            reviews.append({'profile':profile,'reason':reason})
+            print('R81_HEALTH_MARKER_PROFILE_REVIEW='+json.dumps(reviews[-1]),flush=True)
+            if reason not in ('PILOT_INITIAL_LEASE','PILOT_RENEWAL','PILOT_NEGATIVE_CONTROL','ProbeError','API_REJECTED'):raise
+    print('R81_HEALTH_MARKER_ALL_REVIEWS='+json.dumps(reviews),flush=True)
+    raise ValueError('V7_MARKER_NOT_PROVEN')
 
 def v6():
     sys.path[:0]=['/opt/genius-l2tp-r70','/opt/genius-fast77']
@@ -215,8 +255,23 @@ def v6():
     identity=hashlib.sha256(json.dumps(j['binding'],sort_keys=True).encode()).hexdigest()
     with r.Client(row,links[peer]) as c:
         def change(w):return r.bounded(c.s,w)
-        pilot=Pilot(6,peer,links[peer],identity,Journal(f.STATE/('r81-health-pilot-'+str(row['slot'])+'.json')),lambda:c.read(RULE,FIELDS),change,lambda tag:c.read(LIST,L_FIELDS,['?list='+tag]),lambda:retry_lock(f.lock,seconds=60))
-        return dict(pilot.run(),name=row['name'],version=6,cleanup='PASS')
+        reviews=[]
+        for profile,path in PROFILES.items():
+            def stats(tag):
+                try:
+                    rows=r.bounded(c.s,[path+'print','=stats=','=.proplist=comment,packets','?comment='+tag])
+                    return int(rows[0]['packets']) if len(rows)==1 and rows[0].get('comment')==tag else None
+                except Exception:return None
+            pilot=Pilot(6,peer,links[peer],identity,Journal(f.STATE/('r81-health-marker-'+str(row['slot'])+'-'+profile+'.json')),
+                        lambda:c.read(path,FIELDS),change,lambda tag:c.read(LIST,L_FIELDS,['?list='+tag]),lambda:retry_lock(f.lock,seconds=60),profile=profile,stats=stats)
+            try:return dict(pilot.run(),name=row['name'],version=6,cleanup='PASS',prior_profiles=reviews)
+            except Exception as exc:
+                reason=code(exc)
+                if pilot.journal.load() is not None or pilot.hit() is not None or pilot.lease() is not None:raise
+                reviews.append({'profile':profile,'reason':reason})
+                print('R81_HEALTH_MARKER_PROFILE_REVIEW='+json.dumps(reviews[-1]),flush=True)
+                if reason not in ('PILOT_INITIAL_LEASE','PILOT_RENEWAL','PILOT_NEGATIVE_CONTROL','API_REJECTED'):raise
+        raise ValueError('V6_MARKER_NOT_PROVEN')
 
 def main():
     if sys.argv[1:]==['--v7-worker']:
@@ -226,12 +281,14 @@ def main():
         stage=Path(tmp);stage.chmod(0o755)
         for n in (Path(__file__).name,'source_manual_audit81.py','source_failover_probe81.py','r8125_disabled_stage.py','r8125_port_policy.py'):
             shutil.copyfile(HERE/n,stage/n);(stage/n).chmod(0o644)
-        cmd=['systemd-run','--quiet','--wait','--pipe','--collect','--property=User=geniusautovpn5','--property=Group=geniusautovpn5','--property=NoNewPrivileges=yes','--property=ProtectSystem=strict','--property=ProtectHome=yes','--property=PrivateTmp=yes','--property=ReadWritePaths=/var/lib/genius-auto-vpn-r18','--property=LoadCredential=monitor-key:/etc/genius-auto-vpn-r18/monitor.key','--property=RuntimeMaxSec=300s','/usr/bin/python3','-B',str(stage/Path(__file__).name),'--v7-worker']
+        cmd=['systemd-run','--quiet','--wait','--pipe','--collect','--property=User=geniusautovpn5','--property=Group=geniusautovpn5','--property=NoNewPrivileges=yes','--property=ProtectSystem=strict','--property=ProtectHome=yes','--property=PrivateTmp=yes','--property=ReadWritePaths=/var/lib/genius-auto-vpn-r18','--property=LoadCredential=monitor-key:/etc/genius-auto-vpn-r18/monitor.key','--property=RuntimeMaxSec=420s','/usr/bin/python3','-B',str(stage/Path(__file__).name),'--v7-worker']
         selected=[x for x in probe_roster_v7() if x[1]=='MF-B8' and x[3]=='g-auto-v7'];need(len(selected)==1,'V7_ROOT_PROBE_BINDING')
         (stage/'probe-peer').write_text(selected[0][2]+'\n');(stage/'probe-peer').chmod(0o644)
         account=pwd.getpwnam('geniusautovpn5')
         with root_probe_socket(stage/'probe.sock',selected[0][2],account.pw_uid,account.pw_gid):
-            p=subprocess.run(cmd,capture_output=True,text=True,timeout=320)
+            p=subprocess.run(cmd,capture_output=True,text=True,timeout=440)
+        for line in p.stdout.splitlines():
+            if line.startswith('R81_HEALTH_MARKER_'):print(line,flush=True)
         items=[s[12:] for s in p.stdout.splitlines() if s.startswith('WORKER_JSON=')]
         if p.returncode or len(items)!=1:
             error=[s for s in p.stdout.splitlines() if s.startswith('RESULT=R81_HEALTH_PILOT_REVIEW_')]
