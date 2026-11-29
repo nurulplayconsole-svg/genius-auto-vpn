@@ -111,7 +111,7 @@ def setup(lab,version):
     lab.ip('router','route','add','default','dev',dev,'metric','10','table','81')
     nft(lab,'edge',f'''table inet r81_edge_nat {{
  chain post {{ type nat hook postrouting priority 100; policy accept;
- oifname "{q.WAN}" ip saddr {peer} snat to {VPN_EXIT}
+ oifname "{q.WAN}" ip saddr {peer} snat ip to {VPN_EXIT}
  }}
 }}\n''')
     matches='\n'.join(f'  iifname "{LAN}" {s} jump choose' for s in SEL)
@@ -133,8 +133,8 @@ def setup(lab,version):
 {vpn_counts}
  }}
  chain post {{ type nat hook postrouting priority 100; policy accept;
-  iifname "{LAN}" oifname "{dev}" snat to {peer}
-  iifname "{LAN}" oifname "{DIRECT}" snat to {WAN_EXIT}
+  iifname "{LAN}" oifname "{dev}" snat ip to {peer}
+  iifname "{LAN}" oifname "{DIRECT}" snat ip to {WAN_EXIT}
  }}
 }}\n''')
     return dev
