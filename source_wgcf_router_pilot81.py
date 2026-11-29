@@ -893,7 +893,7 @@ NV_PATHS=(WG,TABLE,PEERS,FILTER,FILTER,FILTER,NAT,ADDR,ROUTE,RULE)
 NV_FIELDS={
  TABLE:'name,fib,dynamic,invalid,disabled',
  RULE:'comment,src-address,dst-address,action,table,interface,routing-mark,disabled,dynamic,inactive,invalid',
- FILTER:'comment,chain,action,src-address,dst-address,in-interface,out-interface,disabled,dynamic,invalid,packets',
+ FILTER:'comment,chain,action,jump-target,src-address,dst-address,in-interface,out-interface,disabled,dynamic,invalid,packets',
  NAT:'comment,chain,action,src-address,dst-address,out-interface,disabled,dynamic,invalid,packets',
 }
 def nv_plan(tag,public,server,address,endpoint,port,listen):
@@ -971,11 +971,74 @@ def nv_firewall_rows(reader,path):
     need(all(OID.fullmatch(i or '') for i in ids) and len(set(ids))==len(ids),'NV_FIREWALL_IDS')
     return rs
 
-def nv_effective(rs,chain):
-    # A proven dynamic passthrough is nonterminating; all other dynamic
-    # actions remain in readback and can block the trial.
-    return [r for r in rs if r.get('chain')==chain and not switch_set(r,'disabled')
-            and not (switch_set(r,'dynamic') and r.get('action')=='passthrough')]
+NV_TERMINAL_BLOCK={'drop','reject'}
+NV_CHILD_ACTIONS=NV_TERMINAL_BLOCK|{'return','passthrough'}
+NV_BUILTIN_FILTER_CHAINS={'input','output','forward'}
+
+def nv_nonaccepting_jump(rs,target):
+    # Explore every enabled action in the actually reachable custom chain,
+    # independent of its match criteria. Unknown matches are NOT assumed
+    # false. Drop/reject terminates with a block; return/end of a custom
+    # chain hands control back to the caller. No branch may accept, fasttrack,
+    # jump to a built-in chain or otherwise bypass the subsequent fence.
+    # Reject unknown or missing targets, cycles, invalid jumps and oversized
+    # graphs. Never infer safety from a chain's hotspot-like name.
+    graph={};visiting=set()
+    def visit(name,depth):
+        if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}',name) or name in NV_BUILTIN_FILTER_CHAINS:return 'JUMP_TARGET_UNKNOWN_OR_BUILTIN'
+        if name in visiting:return 'JUMP_CYCLE'
+        if name in graph:return None
+        if depth>8 or len(graph)+len(visiting)>=64:return 'JUMP_GRAPH_LIMIT'
+        enabled=[r for r in rs if r.get('chain')==name and not switch_set(r,'disabled')]
+        if not enabled:return 'JUMP_TARGET_MISSING'
+        if len(enabled)>2048:return 'JUMP_CHAIN_LIMIT'
+        visiting.add(name);actions={}
+        for row in enabled:
+            action=row.get('action')
+            if action=='jump':
+                if switch_set(row,'invalid'):return 'JUMP_INVALID'
+                reason=visit(row.get('jump-target'),depth+1)
+                if reason:return reason
+            elif action not in NV_CHILD_ACTIONS:return 'JUMP_ACCEPT_FASTTRACK_OR_UNKNOWN'
+            actions[action]=actions.get(action,0)+1
+        visiting.remove(name);graph[name]=actions
+        return None
+    reason=visit(target,0)
+    # Sanitized summaries never disclose user-defined chain names or rule
+    # addresses, comments, identities or selectors.
+    counts={}
+    for actions in graph.values():
+        for action,n in actions.items():counts[action]=counts.get(action,0)+n
+    return reason is None,reason,{'custom_chains_proven':len(graph),'reachable_action_counts':counts}
+
+def nv_dynamic_forward_proof(rs,row):
+    if row.get('chain')!='forward' or not switch_set(row,'dynamic'):return False,'NOT_DYNAMIC_FORWARD',{}
+    action=row.get('action')
+    if action in NV_TERMINAL_BLOCK:return True,None,{'terminal_block':True}
+    if action=='passthrough':return True,None,{'nonterminating':True}
+    if action!='jump' or switch_set(row,'invalid'):return False,'DYNAMIC_ACTION_UNPROVEN',{}
+    target=row.get('jump-target')
+    safe,reason,details=nv_nonaccepting_jump(rs,target)
+    details['target_class']=target if target in ('hs-unauth','hs-unauth-to') else 'custom'
+    return safe,reason,details
+
+def nv_effective(rs,chain,report=False):
+    # Keep every potentially bypassing rule. For forward only, a dynamic
+    # drop/reject (or jump whose complete reachable graph cannot accept)
+    # is harmless to the two later DROP fences and need not be moved.
+    # Do not weaken output or srcnat precedence checks.
+    result=[]
+    for row in rs:
+        if row.get('chain')!=chain or switch_set(row,'disabled'):continue
+        if switch_set(row,'dynamic') and row.get('action')=='passthrough':continue
+        if chain=='forward' and switch_set(row,'dynamic'):
+            safe,reason,details=nv_dynamic_forward_proof(rs,row)
+            if report:
+                action=row.get('action')
+                emit('NONVRF_DYNAMIC_FORWARD_PROOF',dict(action=action if action in ('drop','reject','jump','accept','return','fasttrack-connection') else 'other',safe=safe,reason=reason,**details))
+            if safe:continue
+        result.append(row)
+    return result
 
 def nv_chain_first(reader,a):
     chain=a['match']['chain']
@@ -1012,7 +1075,7 @@ def nv_guard_stage(reader,call,items,baseline):
     need(nv_foreign_order(reader,items)==baseline,'NV_FOREIGN_ORDER_DRIFT')
     for path,chain,owned in nv_fence_groups(items):
         for a in owned:nv_check(reader,a)
-        real=nv_effective(nv_firewall_rows(reader,path),chain)
+        real=nv_effective(nv_firewall_rows(reader,path),chain,report=True)
         nv_order_diag(path,chain,real,owned,'INITIAL')
         if nv_order_good(real,owned):continue
         ids={a['id'] for a in owned}
@@ -1042,6 +1105,7 @@ def nv_guard_order(reader,items):
     for path,chain,owned in nv_fence_groups(items):
         real=nv_effective(nv_firewall_rows(reader,path),chain)
         if not nv_order_good(real,owned):
+            if chain=='forward':nv_effective(nv_firewall_rows(reader,path),chain,report=True)
             nv_order_diag(path,chain,real,owned,'GUARD_REVIEW')
             raise ValueError('NV_FENCE_ORDER')
         for a in owned:nv_check(reader,a)
@@ -1173,6 +1237,14 @@ def nonvrf_job(version,peer,binding,base_journal,reader,call):
     tag='g81np'+secrets.token_hex(4);items=nv_plan(tag,pub(private),p['PublicKey'],address,endpoint,port,listen)
     need(not any(nv_object(reader,a) for a in items),'NV_COLLISION')
     baseline=nv_foreign_order(reader,items)
+    frows=nv_firewall_rows(reader,FILTER)
+    forward=[r for r in frows if r.get('chain')=='forward' and not switch_set(r,'disabled')]
+    for row in forward:
+        if not switch_set(row,'dynamic'):break
+        safe,reason,_=nv_dynamic_forward_proof(frows,row)
+        if not safe:
+            nv_effective(frows,'forward',report=True)
+            raise ValueError(reason or 'NV_DYNAMIC_FORWARD_PREFLIGHT')
     j={'schema':2,'route_mode':'NONVRF_POLICY','binding':binding,'peer':peer,'tag':tag,'items':items,'foreign_order':baseline}
     nv_validate(j,binding);journal.save(j)
     emit('NONVRF_STAGE',{'router':NAME,'wan_interface':wan,'source_bound':True,'customer_forwarding':False,'upgrade_or_reboot':False,'planned_objects':len(items)})
