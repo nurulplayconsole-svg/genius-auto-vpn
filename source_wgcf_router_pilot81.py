@@ -67,7 +67,7 @@ def exchange(s,words):
             row[k]=v
         if kind=='!done':
             need(not (words[0]=='/login' and 'ret' in row),'API_LEGACY_LOGIN')
-            if words[0]=='/tool/fetch' and row:rows.append(row)
+            if (words[0]=='/tool/fetch' or words[0].endswith('/add')) and row:rows.append(row)
             return rows
         need(not trap and len(rows)<8192,'API_RESPONSE')
         rows.append(row)
@@ -78,22 +78,86 @@ def rows(reader,path,fields,q=()):
     return reader(path,'.id,'+fields,list(q))
 def query_object(reader,a):
     path=a['path'];f=a['match'];key='name' if path in (WG,VRF) else 'comment'
-    return exact.one(rows(reader,path,FIELDS[path],['?'+key+'='+f[key]]),key,f[key])
-def match(a,r):
-    if not r or not OID.fullmatch(r.get('.id','')):return False
-    if a.get('id') and r['.id']!=a['id']:return False
-    if on(r.get('dynamic')):return False
-    for k,v in a['match'].items():
-        w=r.get(k)
-        if k=='allowed-address':
-            try:
-                if {str(ipaddress.ip_network(x.strip())) for x in w.split(',')}!={v}:return False
-            except (ValueError,AttributeError):return False
-        elif k=='gateway':
-            if w not in (v,v+'@'+a['match']['routing-table']):return False
-        elif k=='persistent-keepalive':
-            if w not in ('25s','00:00:25','25'):return False
-        elif w!=v:return False
+    r=exact.one(rows(reader,path,FIELDS[path],['?'+key+'='+f[key]]),key,f[key])
+    if r is None:return None
+    if path==WG:
+        # RouterOS versions/specific menus can omit common interface fields.
+        # Confirm the same interface ID in the generic menu; do not infer a
+        # missing public key, name, or unverified non-default VRF.
+        generic=exact.one(rows(reader,'/interface/','name,comment,type,disabled',['?name='+f['name']]),'name',f['name'])
+        need(generic is not None and generic['.id']==r['.id'] and generic.get('type')=='wg','WG_INTERFACE_IDENTITY')
+        r=dict(r)
+        for k in ('comment','disabled'):
+            if k not in r or r[k]=='':
+                if k in generic:r[k]=generic[k]
+            elif k in generic:
+                if k=='disabled':need(on(r[k])==on(generic[k]) and off(r[k])==off(generic[k]),'WG_INTERFACE_FIELD_DRIFT')
+                else:need(r[k]==generic[k],'WG_INTERFACE_FIELD_DRIFT')
+        # Explicit main was accepted by the add. RouterOS documents main
+        # as the socket VRF default; a blank/unprinted value represents it.
+        # An explicitly different VRF is never normalized.
+        if r.get('vrf') in (None,''):
+            r['_socket_vrf_defaulted']=True;r['vrf']='main'
+        elif OID.fullmatch(r['vrf']):
+            vrf=rows(reader,VRF,'name',['?.id='+r['vrf']])
+            if len(vrf)==1 and vrf[0].get('.id')==r['vrf']:r['vrf']=vrf[0].get('name')
+        # Some RouterOS versions omit a read-only field on print projection.
+        if 'public-key' not in r:
+            extra=exact.one(rows(reader,WG,'name,public-key',['?name='+f['name']]),'name',f['name'])
+            if extra and extra['.id']==r['.id'] and 'public-key' in extra:r['public-key']=extra['public-key']
+        if not r.get('public-key'):
+            # Only the random, newly journaled interface and same ID.
+            # Derive its public key without ever logging a private key.
+            keyrow=exact.one(rows(reader,WG,'name,private-key',['?name='+f['name']]),'name',f['name'])
+            if keyrow and keyrow['.id']==r['.id'] and keyrow.get('private-key'):
+                try:r['public-key']=pub(keyrow['private-key'])
+                except (ValueError,TypeError):pass
+    return r
+def field_matches(k,w,v,a):
+    if k=='allowed-address':
+        try:return {str(ipaddress.ip_network(x.strip())) for x in w.split(',')}=={v}
+        except (ValueError,AttributeError):return False
+    if k=='gateway':return w in (v,v+'@'+a['match']['routing-table'])
+    if k=='persistent-keepalive':return w in ('25s','00:00:25','25')
+    return w==v
+def mismatches(a,r):
+    if r is None:return ['absent']
+    bad=[k for k,v in a['match'].items() if not field_matches(k,r.get(k),v,a)]
+    if not OID.fullmatch(r.get('.id','')) or a.get('id') and r['.id']!=a['id']:bad.append('id')
+    if on(r.get('dynamic')):bad.append('dynamic')
+    return bad
+def match(a,r):return not mismatches(a,r)
+def report_match(a,r):
+    emit('OBJECT_FIELDS',{'kind':a['path'],'present':r is not None,
+          'matched':[] if r is None else [k for k in a['match'] if field_matches(k,r.get(k),a['match'][k],a)],
+          'mismatches':mismatches(a,r),'missing':[] if r is None else [k for k in a['match'] if k not in r],
+          'disabled':on(r.get('disabled')) if r and 'disabled' in r else None,
+          'socket_vrf_defaulted':bool(r and r.get('_socket_vrf_defaulted'))})
+def orphan_wg_proven(j,a,r,reader):
+    """Recover only the disabled first-add orphan from the earlier revision.
+    Name/comment/correct key, or name/comment/port/MTU, plus independent
+    interface ID, no resource referencing it. No arbitrary prefix cleanup."""
+    if [b['attempted'] for b in j['items']] != [True,False,False,False,False]:return False
+    if a['path']!=WG or not r or not OID.fullmatch(r.get('.id','')) or not on(r.get('disabled')):return False
+    f=a['match'];name=f['name'];oid=r['.id']
+    if a.get('id') and oid!=a['id']:return False
+    if any(r.get(k)!=f[k] for k in ('name','comment')):return False
+    if r.get('vrf')!='main' or on(r.get('dynamic')):return False
+    key_ok=r.get('public-key')==f['public-key']
+    port_mtu_ok=all(r.get(k)==f[k] for k in ('listen-port','mtu'))
+    if not (key_ok or port_mtu_ok):return False
+    # The old preflight recorded only main. A changed VRF may mean another
+    # administrator has assigned the interface; never detach it in that case.
+    vrfs=rows(reader,VRF,FIELDS[VRF])
+    if len(vrfs)!=1 or vrfs[0].get('name')!='main' or vrfs[0].get('interfaces')!='all':return False
+    def refers(value):return any(x.strip().lstrip('!') in (name,oid) for x in value.split(','))
+    for path,field in ((PEERS,'interface'),(ADDR,'interface'),('/ipv6/address/','interface'),('/interface/list/member/','interface'),('/interface/bridge/port/','interface'),('/routing/rule/','interface')):
+        if any(refers(r.get(field,'')) for r in rows(reader,path,field)):return False
+    for r0 in rows(reader,ROUTE,'gateway,immediate-gw'):
+        if any(name in r0.get(k,'') or oid==r0.get(k) for k in ('gateway','immediate-gw')):return False
+    for menu in ('filter','mangle','nat','raw'):
+        for rule in rows(reader,'/ip/firewall/'+menu+'/','in-interface,out-interface'):
+            if any(refers(rule.get(field,'')) for field in ('in-interface','out-interface')):return False
     return True
 def best_route(routes,ip):
     addr=ipaddress.IPv4Address(ip);hits=[]
@@ -155,7 +219,12 @@ def cleanup(j,journal,binding,reader,call):
         if not a['attempted']:continue
         got=query_object(reader,a)
         if got:
-            need(match(a,got),'CLEANUP_IDENTITY_REVIEW')
+            if not match(a,got):
+                report_match(a,got)
+                need(orphan_wg_proven(j,a,got,reader),'CLEANUP_IDENTITY_REVIEW')
+                emit('ORPHAN_DISABLED_OWNERSHIP',True)
+            elif a['path']==WG and [b['attempted'] for b in items]==[True,False,False,False,False] and j.get('recovery_first_add'):
+                need(orphan_wg_proven(j,a,got,reader),'OLD_ORPHAN_DEPENDENCY_REVIEW')
             # VRF must not acquire unrelated members during the short test.
             call(cmd(a['path'],'remove',{'.id':got['.id']}))
             need(query_object(reader,a) is None,'CLEANUP_READBACK')
@@ -181,8 +250,21 @@ def job(version,peer,binding,base_journal,reader,call):
     journal=Journal(base_journal.path.with_name('r81-warp-router-pilot.json'))
     previous=journal.load()
     if previous:
-        cleanup(previous,journal,binding,reader,call)
-        emit('RECOVERY_ONLY',True);return False
+        first_only=[a.get('attempted') for a in previous.get('items',[])]==[True,False,False,False,False]
+        if first_only:
+            a=validate(previous,binding)[0]
+            got=query_object(reader,a)
+            report_match(a,got)
+            # Retrying is permitted only when every installed value is
+            # correct after normalization, or the exact orphan is already gone.
+            can_retry=got is None or match(a,got)
+            previous['recovery_first_add']=True;journal.save(previous)
+            cleanup(previous,journal,binding,reader,call)
+            emit('PREVIOUS_DISABLED_PILOT_CLEANUP',{'safe_retry':can_retry})
+            if not can_retry:return False
+        else:
+            cleanup(previous,journal,binding,reader,call)
+            emit('RECOVERY_ONLY',True);return False
     cfg=configparser.ConfigParser(interpolation=None,strict=True)
     cfg.read(Path(os.environ['CREDENTIALS_DIRECTORY'])/'warp-profile')
     i,p=cfg['Interface'],cfg['Peer']
@@ -211,9 +293,13 @@ def job(version,peer,binding,base_journal,reader,call):
                 del f['public-key'];f.update({'private-key':private,'disabled':'yes'})
             elif a['path']==VRF:f['place-before']=anchor
             a['attempted']=True;journal.save(j)
-            call(cmd(a['path'],'add',f))
+            reply=call(cmd(a['path'],'add',f))
+            ret=[r.get('ret') for r in reply if OID.fullmatch(r.get('ret',''))]
+            if len(ret)==1:a['id']=ret[0];journal.save(j)
             got=query_object(reader,a)
+            if not match(a,got):report_match(a,got)
             need(match(a,got),'OBJECT_READBACK')
+            if a['path']==WG:need(on(got.get('disabled')),'WG_INITIAL_DISABLED_NOT_PROVEN')
             a['id']=got['.id'];journal.save(j)
         # VRF membership must be first, main retains its original all rule.
         v=rows(reader,VRF,FIELDS[VRF])
@@ -272,8 +358,8 @@ def main():
           '--property=ReadWritePaths=/var/lib/genius-auto-vpn-r18',
           '--property=LoadCredential=monitor-key:/etc/genius-auto-vpn-r18/monitor.key',
           '--property=LoadCredential=warp-profile:'+str(PROFILE),
-          '--property=RuntimeMaxSec=300s','/usr/bin/python3','-B',str(stage/Path(__file__).name),'--worker']
-        p=subprocess.run(args,capture_output=True,text=True,timeout=320)
+          '--property=RuntimeMaxSec=420s','/usr/bin/python3','-B',str(stage/Path(__file__).name),'--worker']
+        p=subprocess.run(args,capture_output=True,text=True,timeout=440)
         for l in p.stdout.splitlines():
             if l.startswith(('R81_WARP_ROUTER_','R81_EXACT_CLEANUP_API_CONNECTED=','RESULT=')):print(l,flush=True)
         need(p.returncode==0 and 'RESULT=R81_WGCF_DIRECT_ROUTER_IPV4_TLS_PILOT_PASS' in p.stdout,'DIRECT_PILOT_REVIEW')
