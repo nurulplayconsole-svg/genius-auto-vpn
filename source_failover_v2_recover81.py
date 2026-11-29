@@ -14,8 +14,10 @@ from source_failover_cleanup_exact81 import exchange
 HERE=Path(__file__).resolve().parent
 RUNTIME=Path('/opt/genius-fast77/failover_runtime81.py')
 V2=Path('/root/GENIUS_R81_STRICT_V2')
-BACK=Path('/root/GENIUS_R81_STRICT_V2_ICMP_RECOVERY')
-OLD='8516bbd93dbc70c94694759811c1d484223eb7ceff0f185bad1e50399d3697ca'
+FIRST_BACK=Path('/root/GENIUS_R81_STRICT_V2_ICMP_RECOVERY')
+BACK=Path('/root/GENIUS_R81_STRICT_V2_FULL_RECEIVER_RECOVERY')
+FIRST='8516bbd93dbc70c94694759811c1d484223eb7ceff0f185bad1e50399d3697ca'
+OLD='0413b23cc3a7e05808a9fb05e911501e7be8a8edd03f7d113d968eec639c90a6'
 PEER='10.253.247.3'
 NEW_IP='10.253.246.9'
 NEW_NAME='Darwish mazoora'
@@ -40,9 +42,14 @@ def new_router():
     resolved=sorted(set(x.split()[0] for x in dns.stdout.splitlines() if x.split()))
     age=int(time.time())-int(hs[0]) if len(hs)==1 and hs[0].isdigit() and int(hs[0])>0 else None
     live_ok=a==[ip+'/32'] and route_ok and len(hs)==1 and wg('listen-port')=='51826'
+    probe=None
+    if live_ok:
+        probe=old.cmd('ping','-I',iface,'-c','2','-W','2',ip,timeout=8,check=False).returncode==0
+        hs=bykey('latest-handshakes')
+        age=int(time.time())-int(hs[0]) if len(hs)==1 and hs[0].isdigit() and int(hs[0])>0 else None
     emit('NEW_ROUTER',{'name':name,'ip':ip,'reservation':'PRESENT','live_peer':bool(a),
         'allowed_ip_exact':a==[ip+'/32'],'route_exact':route_ok,'listen_port':wg('listen-port'),
-        'endpoint_present':bool(ep and ep[0]!='(none)'),'handshake_age_seconds':age,
+        'endpoint_present':bool(ep and ep[0]!='(none)'),'handshake_age_seconds':age,'tunnel_ping_reply':probe,
         'server_endpoint':'bgp.geniusapps.store','endpoint_dns_ipv4':resolved,
         'router_public_key':k,'server_public_key':wg('public-key'),
         'result':'HANDSHAKE_RECENT' if live_ok and age is not None and 0<=age<=180 else
@@ -56,14 +63,16 @@ def details(v,peer,j,save,s,name):
         reduced=[r for r in exchange(s,fo.read_words('FILTER')) if r.get('comment')==tag]
         full=[r for r in exchange(s,[fo.PATHS['FILTER']+'print']) if r.get('comment')==tag]
         def safe(rs):
-            return [{'id':r.get('.id'),'icmp_options':r.get('icmp-options'),'protocol':r.get('protocol'),'disabled':r.get('disabled'),'dynamic':r.get('dynamic')} for r in rs]
+            return [{'id':r.get('.id'),'icmp_options':r.get('icmp-options'),'protocol':r.get('protocol'),'disabled':r.get('disabled'),'dynamic':r.get('dynamic'),'content_match':r.get('content')==a['fields'].get('content')} for r in rs]
         emit('V6_ICMP_READBACK',{'router':name,'expected_icmp_options':a['fields'].get('icmp-options'),'journal_id':a.get('id'),'reduced':safe(reduced),'full':safe(full)})
     return withdraw.cleanup_original(v,peer,j,save,s,name)
 
 def install_runtime():
     current,st=old.read(RUNTIME);new=(HERE/RUNTIME.name).read_bytes()
     need(old.sha(current)==OLD or current==new,'V2_RUNTIME_DRIFT')
-    need(old.getjson(V2/'manifest.json')[str(RUNTIME)]['new_sha256']==OLD,'V2_MANIFEST_DRIFT')
+    need(old.getjson(V2/'manifest.json')[str(RUNTIME)]['new_sha256']==FIRST,'V2_MANIFEST_DRIFT')
+    first=old.getjson(FIRST_BACK/'manifest.json')
+    need(first['sha256']==FIRST and first['new_sha256']==OLD and old.sha(old.read(FIRST_BACK/RUNTIME.name)[0])==FIRST,'FIRST_REPAIR_MANIFEST_DRIFT')
     compile(new,str(RUNTIME),'exec')
     if current==new:emit('RUNTIME','ALREADY_REPAIRED');return
     need(not BACK.exists(),'RECOVERY_BACKUP_EXISTS')
@@ -91,7 +100,7 @@ def main():
         withdraw.cleanup_original=withdraw.cleanup
         withdraw.cleanup=details
         withdraw.v6()
-    started=time.time();end=started+240
+    started=time.time();end=started+240;ok=False;ds=old.status()
     while time.time()<end:
         rem=withdraw.remaining();ds=old.status()
         ok=not rem and set(ds)=={6,7} and all(d.get('status')=='SYNCED' and d.get('port_policy_enabled') and d.get('ready')==d.get('synced')==d.get('port_synced') and d.get('ready',0)>=(2 if v==6 else 7) and d.get('review')==d.get('port_review')==d.get('waiting')==0 and d.get('updated',0)>=started-5 for v,d in ds.items())
