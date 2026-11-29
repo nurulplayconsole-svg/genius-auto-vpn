@@ -193,6 +193,12 @@ def tick():
             f.say('R81_ACTIVATION_WAIT=PORT_HOST_READBACK');return
     except (OSError,ValueError,RuntimeError,KeyError):
         f.say('R81_ACTIVATION_WAIT=PORT_HOST_READBACK');return
+    # Require the actual panel-facing brokers after the port gate has been
+    # staged. Timer retries remain read-only; do not restart live management
+    # during periodic activation attempts.
+    try:f.verify_enrollment_brokers(d['counts'],attempts=1)
+    except (f.Review,OSError,ValueError,KeyError):
+        f.say('R81_ACTIVATION_WAIT=ENROLLMENT_BROKERS');return
     batch,normal=closure(wan,True)
     f.cmd('nft','-c','-f','-',data=batch.encode())
     f.cmd('nft','-f','-',data=batch.encode())
