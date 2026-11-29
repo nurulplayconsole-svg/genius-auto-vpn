@@ -6,11 +6,11 @@ one verified v7 and one verified v6 router. A successful reverse ping
 challenge precedes every confirmation. Prove first admission, renewal,
 expiry, recovery, and cleanup WITHOUT interrupting the tunnel.
 """
-import contextlib,hashlib,json,os,re,shutil,sqlite3,subprocess,sys,tempfile,time
+import contextlib,hashlib,json,os,pwd,re,shutil,socket,sqlite3,struct,subprocess,sys,tempfile,threading,time
 from pathlib import Path
 from types import SimpleNamespace
 from source_manual_audit81 import retry_lock,code
-from source_failover_probe81 import valid_peer,ping,route_ok
+from source_failover_probe81 import valid_peer,ping,route_ok,v7 as probe_roster_v7
 from r8125_disabled_stage import Journal,OID
 
 HERE=Path(__file__).resolve().parent
@@ -47,6 +47,49 @@ def exact(r,f):
     return bool(OID.fullmatch(r.get('.id',''))) and r.get('dynamic','false')=='false' and r.get('invalid','false')=='false' and all(equivalent(k,r.get(k),v) for k,v in f.items())
 def arguments(op,fields):
     return [RULE+op]+['='+k+'='+('no' if v=='false' else 'yes' if v=='true' else v) for k,v in fields.items()]
+
+def probe_request(request,client_uid,uid,peer):
+    need(client_uid==uid,'PROBE_CLIENT_UID')
+    need(request in (b'56',b'112'),'PROBE_SIZE')
+    need(route_ok(7,peer,'g-auto-v7'),'PROBE_ROUTE_DRIFT')
+    gate=valid_peer(7,peer,'g-auto-v7')
+    n=ping(peer,'g-auto-v7',gate,int(request))
+    return str(n if n in (0,1,2) else -1).encode()
+
+@contextlib.contextmanager
+def root_probe_socket(path,peer,uid,gid):
+    """Only two ICMP sizes to one root-verified peer; no arbitrary commands.
+    The private, short-lived socket is not exposed outside this test.
+    """
+    valid_peer(7,peer,'g-auto-v7')
+    sock=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+    sock.bind(str(path));os.chown(path,uid,gid);os.chmod(path,0o600)
+    sock.listen(4);sock.settimeout(.25)
+    stop=threading.Event()
+    def serve():
+        while not stop.is_set():
+            try:conn,_=sock.accept()
+            except socket.timeout:continue
+            except OSError:break
+            with conn:
+                try:
+                    conn.settimeout(2)
+                    _,client_uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+                    request=conn.recv(16)
+                    conn.sendall(probe_request(request,client_uid,uid,peer))
+                except Exception:
+                    try:conn.sendall(b'-1')
+                    except OSError:pass
+    worker=threading.Thread(target=serve,daemon=True);worker.start()
+    try:yield
+    finally:
+        stop.set();sock.close();worker.join(7);Path(path).unlink(missing_ok=True)
+
+def root_ping_client(path,size):
+    need(size in (56,112),'PROBE_SIZE')
+    with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as s:
+        s.settimeout(8);s.connect(str(path));s.sendall(str(size).encode());reply=s.recv(16)
+    return int(reply) if reply in (b'0',b'1',b'2') else None
 
 class Pilot:
     def __init__(self,version,peer,dev,identity,journal,read,change,read_list,lock,probe=None,clock=None):
@@ -133,6 +176,7 @@ def v7():
         chosen=[p for p in inv if p['name']=='MF-B8' and p['status']=='CANDIDATE'];need(len(chosen)==1,'V7_PILOT_READY')
         p=chosen[0];key=(Path(os.environ['CREDENTIALS_DIRECTORY'])/'monitor-key').read_bytes()
         saved=ft.prepare_saved(snap,rows,SimpleNamespace(cipher=AESGCM(key)),p)
+    need((HERE/'probe-peer').read_text().strip()==p['ip'],'V7_ROOT_PEER_MISMATCH')
     bid=p['binding'];d=rt.STATE/'r55-fleet'/bid
     need(d.is_dir() and (d/'r49-stage.lock').is_file(),'V7_STORE_MISSING')
     store=Store(d);rd.QUERIES+=(('HEALTH_PILOT',RULE+'print','=.proplist='+FIELDS),)
@@ -155,7 +199,7 @@ def v7():
         def read_list(tag):
             # This print command is the only additional read through call().
             return change([LIST+'print','=.proplist='+L_FIELDS,'?list='+tag])
-        pilot=Pilot(7,p['ip'],'g-auto-v7',bid+':'+gen,Journal(d/'r81-health-pilot.json'),lambda:read(('HEALTH_PILOT',))['HEALTH_PILOT'],change,read_list,lambda:retry_lock(store.lock,seconds=90))
+        pilot=Pilot(7,p['ip'],'g-auto-v7',bid+':'+gen,Journal(d/'r81-health-pilot.json'),lambda:read(('HEALTH_PILOT',))['HEALTH_PILOT'],change,read_list,lambda:retry_lock(store.lock,seconds=90),probe=lambda size:root_ping_client(HERE/'probe.sock',size))
         return dict(pilot.run(),name=p['name'],version=7,cleanup='PASS')
 
 def v6():
@@ -183,7 +227,11 @@ def main():
         for n in (Path(__file__).name,'source_manual_audit81.py','source_failover_probe81.py','r8125_disabled_stage.py','r8125_port_policy.py'):
             shutil.copyfile(HERE/n,stage/n);(stage/n).chmod(0o644)
         cmd=['systemd-run','--quiet','--wait','--pipe','--collect','--property=User=geniusautovpn5','--property=Group=geniusautovpn5','--property=NoNewPrivileges=yes','--property=ProtectSystem=strict','--property=ProtectHome=yes','--property=PrivateTmp=yes','--property=ReadWritePaths=/var/lib/genius-auto-vpn-r18','--property=LoadCredential=monitor-key:/etc/genius-auto-vpn-r18/monitor.key','--property=RuntimeMaxSec=300s','/usr/bin/python3','-B',str(stage/Path(__file__).name),'--v7-worker']
-        p=subprocess.run(cmd,capture_output=True,text=True,timeout=320)
+        selected=[x for x in probe_roster_v7() if x[1]=='MF-B8' and x[3]=='g-auto-v7'];need(len(selected)==1,'V7_ROOT_PROBE_BINDING')
+        (stage/'probe-peer').write_text(selected[0][2]+'\n');(stage/'probe-peer').chmod(0o644)
+        account=pwd.getpwnam('geniusautovpn5')
+        with root_probe_socket(stage/'probe.sock',selected[0][2],account.pw_uid,account.pw_gid):
+            p=subprocess.run(cmd,capture_output=True,text=True,timeout=320)
         items=[s[12:] for s in p.stdout.splitlines() if s.startswith('WORKER_JSON=')]
         if p.returncode or len(items)!=1:
             error=[s for s in p.stdout.splitlines() if s.startswith('RESULT=R81_HEALTH_PILOT_REVIEW_')]
