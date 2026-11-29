@@ -17,6 +17,7 @@ HERE=Path(__file__).resolve().parent
 NAME='OPSS'
 PEER='10.253.246.8'
 COMPARE=False
+POLICY_PREFLIGHT=False
 DEST='1.1.1.1'
 WG='/interface/wireguard/'
 PEERS=WG+'peers/'
@@ -781,8 +782,9 @@ def local_path_snapshot(reader):
     emit('LOCAL_PATH_READONLY',{'rp_filter':rp if rp in ('no','loose','strict') else 'UNAVAILABLE','chains':result,'global_counters_not_packet_attribution':True})
 
 def select_target(args):
-    global NAME,PEER,COMPARE
-    need(args in ([],['--compare-oasis'],['--worker'],['--worker','--compare-oasis']),'INVALID_ARGUMENTS')
+    global NAME,PEER,COMPARE,POLICY_PREFLIGHT
+    need(args in ([],['--compare-oasis'],['--worker'],['--worker','--compare-oasis'],['--opss-policy-preflight'],['--worker','--opss-policy-preflight']),'INVALID_ARGUMENTS')
+    POLICY_PREFLIGHT='--opss-policy-preflight' in args
     COMPARE='--compare-oasis' in args
     NAME,PEER=('OASIS','10.253.246.4') if COMPARE else ('OPSS','10.253.246.8')
     return '--worker' in args
@@ -816,6 +818,67 @@ def profile_lock():
         except BlockingIOError:raise ValueError('PROFILE_PILOT_BUSY') from None
         yield
     finally:os.close(fd)
+
+def nondefault_covering(rows_,source,field):
+    """Count any non-default IPv4 network covering the private test source.
+    Never log customer networks. An unknown address format blocks the plan."""
+    covered=unknown=0
+    for r in rows_:
+        v=r.get(field,'')
+        try:
+            n=ipaddress.IPv4Network(v,strict=False)
+        except (ValueError,TypeError):
+            unknown+=1;continue
+        if n.prefixlen and source in n:covered+=1
+    return covered,unknown
+
+def policy_preflight_job(version,peer,binding,base_journal,reader,call):
+    # read-only: use the same authenticated and identity-bound session/lock;
+    # no call(), no journal save/unlink, no test objects, no upgrade or reboot.
+    need(version==7 and NAME=='OPSS' and peer==PEER,'PEER_SCOPE')
+    journal=Journal(base_journal.path.with_name('r81-warp-router-pilot.json'))
+    need(journal.load() is None,'PREVIOUS_PILOT_REVIEW')
+    platform=pilot_platform(reader)
+    emit('POLICY_PREFLIGHT_PLATFORM',{'router':NAME,'version':platform['version'],'board':platform['board-name'],'upgrade_or_reboot':False})
+    cfg=configparser.ConfigParser(interpolation=None,strict=True)
+    cfg.read(Path(os.environ['CREDENTIALS_DIRECTORY'])/'warp-profile')
+    a=ipaddress.IPv4Interface(cfg['Interface']['Address'].split(',')[0].strip())
+    need(a.network.prefixlen==32 and not a.ip.is_global and str(a.ip)!=DEST,'PROFILE_SCOPE')
+    source=a.ip
+    endpoint=(HERE/'warp-endpoint').read_text().strip()
+    _,wan=topology(reader,endpoint)
+    addrs=rows(reader,ADDR,'address,interface,disabled,invalid')
+    addr_hit,addr_unknown=nondefault_covering(addrs,source,'address')
+    routes=rows(reader,ROUTE,'dst-address,routing-table,active,disabled,dynamic')
+    route_hit,route_unknown=nondefault_covering(routes,source,'dst-address')
+    tables=rows(reader,'/routing/table/','name,fib,dynamic,disabled')
+    need(len([t for t in tables if t.get('name')=='main'])==1,'MAIN_TABLE_REVIEW')
+    rules=rows(reader,'/routing/rule/','disabled,dynamic,action,table')
+    foreign_rules=sum(not on(r.get('disabled')) and not on(r.get('dynamic')) for r in rules)
+    settings=reader('/routing/settings/','policy-rules',[])
+    policy=re.split(r'[,\s]+',settings[0].get('policy-rules','').strip()) if len(settings)==1 else []
+    order_ok=policy in (['mangle','vrf-lookup','vrf-unreach','local','user','main'],['vrf-lookup','vrf-unreach','local','user','mangle','main'])
+    wg=rows(reader,WG,'name,public-key')
+    profile_key_collisions=sum(r.get('public-key')==pub(cfg['Interface']['PrivateKey']) for r in wg)
+    unknown_wg_keys=sum(not r.get('public-key') for r in wg)
+    # Inventory relevant output chains without reading comments, addresses or
+    # rule contents into the terminal. Existing mangle/NAT must stay intact.
+    chains={}
+    for menu,chain in (('filter','output'),('mangle','output'),('raw','output'),('nat','output')):
+        rs=rows(reader,'/ip/firewall/'+menu+'/','chain,action,disabled')
+        active=[r for r in rs if r.get('chain')==chain and not on(r.get('disabled'))]
+        chains[menu]=len(active)
+    # Existing srcnat/postrouting rules can affect a future test; report
+    # their counts, not their fields, and inspect exact scope before staging.
+    post={}
+    for menu,chain in (('mangle','postrouting'),('nat','srcnat'),('filter','input')):
+        rs=rows(reader,'/ip/firewall/'+menu+'/','chain,action,disabled')
+        post[menu]=sum(r.get('chain')==chain and not on(r.get('disabled')) for r in rs)
+    blockers={}
+    for k,v in (('source_address_collision',addr_hit),('address_unclassified',addr_unknown),('source_route_collision',route_hit),('route_unclassified',route_unknown),('existing_profile_key',profile_key_collisions),('unknown_wireguard_key',unknown_wg_keys),('foreign_routing_rules',foreign_rules),('policy_order_unproven',not order_ok),('active_output_rules',sum(chains.values())),('table_limit',len(tables)>=4095)):
+        if v:blockers[k]=int(v)
+    emit('POLICY_PREFLIGHT',{'router':NAME,'wan_interface':wan,'nondefault_source_route_matches':route_hit,'source_address_network_matches':addr_hit,'routing_tables':len(tables),'user_lookup_before_main':order_ok,'active_output_rules_by_menu':chains,'other_chain_counts':post,'blockers':blockers,'customer_policy_edits':0,'router_configuration_writes':0,'profile_reused':True,'non_vrf_trial':'PENDING_DESIGN_AND_LIVE_PROBE','firmware_upgrade':False,'router_reboot':False})
+    return not blockers
 
 def job(version,peer,binding,base_journal,reader,call):
     need(version==7 and peer==PEER,'PEER_SCOPE')
@@ -955,9 +1018,9 @@ def main():
         exact.TARGETS[7]=(NAME,PEER,'unused')
         exact.exchange=exchange
         exact.retry_lock=pilot_lock
-        result=exact.run_v7(job)
-        need(result,'PILOT_REVIEW')
-        print('RESULT=R81_WGCF_DIRECT_ROUTER_IPV4_TLS_PILOT_PASS',flush=True);return
+        result=exact.run_v7(policy_preflight_job if POLICY_PREFLIGHT else job)
+        need(result,'POLICY_PREFLIGHT_REVIEW' if POLICY_PREFLIGHT else 'PILOT_REVIEW')
+        print('RESULT=R81_OPSS_NONVRF_READONLY_PREFLIGHT_PASS' if POLICY_PREFLIGHT else 'RESULT=R81_WGCF_DIRECT_ROUTER_IPV4_TLS_PILOT_PASS',flush=True);return
     need(os.geteuid()==0,'ROOT_REQUIRED')
     with profile_lock():
         check_profile_journals()
@@ -985,15 +1048,17 @@ def launch():
           '--property=LoadCredential=warp-profile:'+str(PROFILE),
           '--property=RuntimeMaxSec=1200s','/usr/bin/python3','-B',str(stage/Path(__file__).name),'--worker']
         if COMPARE:args.append('--compare-oasis')
+        if POLICY_PREFLIGHT:args.append('--opss-policy-preflight')
         # Stream sanitized status as the lock wait proceeds instead of
         # hiding progress for several minutes. Systemd enforces runtime.
         passed=False
+        expected='RESULT=R81_OPSS_NONVRF_READONLY_PREFLIGHT_PASS' if POLICY_PREFLIGHT else 'RESULT=R81_WGCF_DIRECT_ROUTER_IPV4_TLS_PILOT_PASS'
         with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1) as p:
             for l in p.stdout:
                 l=l.rstrip('\r\n')
                 if l.startswith(('R81_WARP_ROUTER_','R81_EXACT_CLEANUP_API_CONNECTED=','RESULT=')):
                     print(l,flush=True)
-                if l=='RESULT=R81_WGCF_DIRECT_ROUTER_IPV4_TLS_PILOT_PASS':passed=True
+                if l==expected:passed=True
             need(p.wait(timeout=15)==0 and passed,'DIRECT_PILOT_REVIEW')
 
 if __name__=='__main__':
