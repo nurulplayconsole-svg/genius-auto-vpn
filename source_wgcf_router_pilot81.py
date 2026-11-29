@@ -328,6 +328,10 @@ def fresh_peer(r,endpoint,port):
     return bool(r and age is not None and age<=90 and r.get('current-endpoint-address')==endpoint and r.get('current-endpoint-port')==str(port) and not on(r.get('disabled')))
 def exact_projection(reader,path,fields,key,value):
     return exact.one(rows(reader,path,fields,['?'+key+'='+value]),key,value)
+def switch_set(row,key):
+    # ROS 7.24.5 represents the FIB switch as a present empty property.
+    # Missing and explicit false/no are not evidence of an enabled flag.
+    return bool(row is not None and key in row and row[key] in ('','true','yes'))
 def route_state(reader,items,anchor,peer):
     '''Read the same owned static path in config, RIB and FIB mapping.'''
     a=items[4];wire=items[0]['match']['name'];table=items[1]['match']['name'];target=a['match']['dst-address']
@@ -345,24 +349,25 @@ def route_state(reader,items,anchor,peer):
     addr=query_object(reader,items[3])
     iface_ok=bool(iface and iface.get('.id')==items[0]['id'] and iface.get('type')=='wg' and off(iface.get('disabled')) and on(iface.get('running')))
     addr_ok=bool(match(items[3],addr) and addr.get('vrf')==table and addr.get('actual-interface')==wire and not on(addr.get('invalid')) and not on(addr.get('disabled')))
-    fib_ok=bool(tab and on(tab.get('fib')) and not on(tab.get('disabled')) and not on(tab.get('invalid')))
+    fib_ok=bool(tab and switch_set(tab,'fib') and not switch_set(tab,'disabled') and not switch_set(tab,'invalid'))
     def negative(row):
-        return any(on(row.get(k)) for k in ('disabled','inactive','invalid','unreachable','filtered','blackhole','ecmp')) or off(row.get('active'))
+        return any(switch_set(row,k) for k in ('disabled','inactive','invalid','unreachable','filtered','blackhole','ecmp')) or off(row.get('active'))
     def immediate(row):
         g=row.get('immediate-gw','')
         return g in (wire,wire+'@'+table) or g==DEST+'%'+wire
     support=bool(vrf_ok and iface_ok and addr_ok and fib_ok and rib and not off(rib.get('static')))
     # Explicit RIB active + WG next-hop are positive evidence. Missing active
     # on the reduced IP menu is not alone a negative; an explicit false is.
-    active=bool(support and on(rib.get('active')) and immediate(rib) and not negative(rib) and not negative(ip)
+    rib_active=bool(rib and (on(rib.get('active')) or (not off(rib.get('active')) and rib.get('contribution')=='active')))
+    active=bool(support and rib_active and rib.get('contribution') in (None,'','active') and immediate(rib) and not negative(rib) and not negative(ip)
                 and (not ip.get('immediate-gw') or immediate(ip)))
     # Only retry when the same route exists, explicitly inactive/unreachable,
     # unresolved, all other topology checks pass, and the gateway is bare.
     # No guessed alternate routes if the RIB is absent or ambiguous.
-    inactive=bool(rib and (off(rib.get('active')) or on(rib.get('unreachable')) or on(rib.get('inactive'))))
-    retry=bool(support and inactive and not on(ip.get('active')) and ip.get('gateway')==wire and rib.get('gateway')==wire
+    inactive=bool(rib and (off(rib.get('active')) or switch_set(rib,'unreachable') or switch_set(rib,'inactive') or rib.get('contribution')=='unreachable'))
+    retry=bool(support and inactive and not rib_active and not switch_set(ip,'active') and ip.get('gateway')==wire and rib.get('gateway')==wire
                and ip.get('immediate-gw','') in ('','unreachable','unknown') and rib.get('immediate-gw','') in ('','unreachable','unknown')
-               and not any(on(r.get(k)) for r in (ip,rib) for k in ('disabled','filtered','blackhole','ecmp')))
+               and not any(switch_set(r,k) for r in (ip,rib) for k in ('disabled','filtered','blackhole','ecmp')))
     def show(row,fields):
         return {k:row[k] for k in fields.split(',') if row and k in row}
     report={'ip_route':show(ip,ROUTE_DIAG),'rib_route':show(rib,ROUTE_DIAG),'rib_candidates':len(candidates),'rib_candidate_readback':[show(r,ROUTE_DIAG) for r in candidates[:4]],
@@ -371,7 +376,7 @@ def route_state(reader,items,anchor,peer):
             'address':show(addr,'interface,actual-interface,vrf,disabled,invalid,dynamic'),
             'fresh_handshake_age_seconds':age_seconds(peer.get('last-handshake')) if peer else None,
             'rx':counter(peer,'rx') if peer else 0,'tx':counter(peer,'tx') if peer else 0,
-            'active_proven':active,'qualified_gateway_retry_allowed':retry}
+            'fib_flag_proven':fib_ok,'rib_active_proven':rib_active,'active_proven':active,'qualified_gateway_retry_allowed':retry}
     return active,retry,report
 def wait_route(reader,items,anchor,peer,phase,attempts=5):
     for i in range(attempts):
@@ -381,7 +386,7 @@ def wait_route(reader,items,anchor,peer,phase,attempts=5):
         if i+1<attempts:time.sleep(2)
     return False,retry
 def prove_route(reader,call,items,anchor,peer,j,journal):
-    active,retry=wait_route(reader,items,anchor,peer,'ORIGINAL_GATEWAY')
+    active,retry=wait_route(reader,items,anchor,peer,'ORIGINAL_GATEWAY',attempts=3)
     if active:return
     if not retry:raise ValueError('VRF_ROUTE_INACTIVE_OR_UNPROVEN')
     a=items[4];wire=items[0]['match']['name'];table=items[1]['match']['name']
