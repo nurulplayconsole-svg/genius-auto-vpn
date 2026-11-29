@@ -27,7 +27,7 @@ FIELDS={
  WG:'name,comment,public-key,listen-port,mtu,vrf,disabled',
  VRF:'name,interfaces,disabled',
  PEERS:'comment,interface,public-key,allowed-address,endpoint-address,endpoint-port,persistent-keepalive,disabled,rx,tx,last-handshake,current-endpoint-address,current-endpoint-port',
- ADDR:'comment,address,interface,actual-interface,vrf,disabled,dynamic,invalid',
+ ADDR:'comment,address,network,interface,actual-interface,vrf,disabled,dynamic,invalid',
  ROUTE:'comment,dst-address,gateway,routing-table,pref-src,disabled,dynamic,active,immediate-gw'
 }
 def need(v,why):
@@ -191,6 +191,8 @@ def field_matches(k,w,v,a):
         try:return {str(ipaddress.ip_network(x.strip())) for x in w.split(',')}=={v}
         except (ValueError,AttributeError):return False
     if k=='gateway':return w in (v,v+'@'+a['match']['routing-table'])
+    if k=='network' and a.get('network_pending') is True:
+        return w in (None,'',v,str(ipaddress.IPv4Interface(a['match']['address']).ip))
     if k=='pref-src' and a.get('preferred_source_pending') is True:
         # Both the pre-set (unset) and intended exact value are journaled
         # before an uncertain set. Never accept another preferred source.
@@ -301,7 +303,7 @@ def topology(reader,endpoint):
     rules=rows(reader,'/routing/rule/','disabled,dynamic')
     need(not any(not on(r.get('disabled')) and not on(r.get('dynamic')) for r in rules),'ROUTING_RULE_REVIEW')
     return vrfs[0]['.id'],dev
-def plan(tag,private,server,address,endpoint,port,listen):
+def plan(tag,private,server,address,endpoint,port,listen,connected=False):
     wire=tag+'w';table=tag+'v';test=DEST+'/32'
     items=[
       (WG,dict(name=wire,comment=tag+'-wg',mtu='1280',vrf='main',**{'listen-port':str(listen),'public-key':pub(private)})),
@@ -309,7 +311,11 @@ def plan(tag,private,server,address,endpoint,port,listen):
       (PEERS,dict(comment=tag+'-peer',interface=wire,**{'public-key':server,'allowed-address':test,'endpoint-address':endpoint,'endpoint-port':str(port),'persistent-keepalive':'25s'})),
       (ADDR,dict(comment=tag+'-address',address=address,interface=wire)),
       (ROUTE,dict(comment=tag+'-route',**{'dst-address':test,'gateway':wire,'routing-table':table}))]
-    return [dict(path=p,match=f,id=None,attempted=False) for p,f in items]
+    result=[dict(path=p,match=f,id=None,attempted=False) for p,f in items]
+    if connected:
+        result[3]['match']['network']=DEST
+        result[3]['network_pending']=True
+    return result
 def validate(j,binding):
     need(j.get('schema')==1 and j.get('binding')==binding and j.get('peer')==PEER,'PILOT_BINDING')
     tag=j.get('tag','');need(re.fullmatch('g81wp[0-9a-f]{8}',tag),'PILOT_TAG')
@@ -329,6 +335,16 @@ def validate(j,binding):
         need(type(items[4].get('preferred_source_pending',False)) is bool,'JOURNAL_SOURCE_PENDING')
     else:need(not items[4].get('preferred_source_pending'),'JOURNAL_SOURCE_PENDING')
     need(items[4]['match']==route,'JOURNAL_ROUTE')
+    mode=j.get('route_mode','STATIC')
+    need(mode in ('STATIC','CONNECTED_P2P'),'JOURNAL_ROUTE_MODE')
+    if mode=='CONNECTED_P2P':
+        address=items[3]['match']['address']
+        need(ipaddress.IPv4Interface(address).network.prefixlen==32 and str(ipaddress.IPv4Interface(address).ip)!=DEST,'JOURNAL_CONNECTED_ADDRESS')
+        need(items[3]['match']=={'comment':tag+'-address','address':address,'interface':tag+'w','network':DEST},'JOURNAL_CONNECTED_SCOPE')
+        need(type(items[3].get('network_pending')) is bool,'JOURNAL_NETWORK_PENDING')
+        need(not items[4]['attempted'] and items[4]['id'] is None and 'pref-src' not in route and not j.get('route_retry') and not j.get('route_gateway_request'),'JOURNAL_CONNECTED_STATIC_CONFLICT')
+    else:
+        need('network' not in items[3]['match'] and not items[3].get('network_pending'),'JOURNAL_STATIC_NETWORK')
     requested=j.get('route_gateway_request')
     if requested is not None:need(requested==tag+'w@'+tag+'v','JOURNAL_ROUTE_REQUEST')
     retry=j.get('route_retry')
@@ -355,8 +371,16 @@ def cleanup(j,journal,binding,reader,call):
             removed+=1
         a['attempted']=False;journal.save(j)
     for a in items:need(query_object(reader,a) is None,'CLEANUP_REMAINING')
+    report={'removed':removed,'remaining':0,'router':NAME}
+    if j.get('route_mode')=='CONNECTED_P2P':
+        table=items[1]['match']['name'];target=DEST+'/32'
+        for path in (ROUTE,'/routing/route/'):
+            need(not any(r.get('routing-table')==table and r.get('dst-address')==target
+                         for r in rows(reader,path,'dst-address,routing-table',['?routing-table='+table])),
+                 'CLEANUP_CONNECTED_ROUTE_REMAINING')
+        report['connected_routes_remaining']=0
     journal.path.unlink()
-    emit('CLEANUP',{'removed':removed,'remaining':0,'router':NAME})
+    emit('CLEANUP',report)
 def fetch(call,table,source,measure=None,auto_guard=None):
     need(re.fullmatch('g81wp[0-9a-f]{8}v',table) and str(ipaddress.IPv4Address(source))==source,'FETCH_SCOPE')
     # RouterOS documents output=user together with as-value. Use bounded
@@ -443,6 +467,7 @@ def ping_probe(call,table,source,measure,auto_guard=None,wire=None,label='ICMP_V
         emit('PING_RESULT',{'probe':label,'status':'API_REJECTED','replies':None})
         return None
     statuses={}
+    other_words={}
     replies=set()
     for r in result:
         status=r.get('status','').lower()
@@ -458,6 +483,13 @@ def ping_probe(call,table,source,measure,auto_guard=None,wire=None,label='ICMP_V
                    'NO_BUFFER' if 'buffer' in status else
                    'SEND_FAILED' if 'send' in status else 'OTHER')
             statuses[reason]=statuses.get(reason,0)+1
+            if reason=='OTHER':
+                # Print only allowlisted diagnostic vocabulary, never addresses,
+                # arbitrary response values, identifiers or credentials.
+                safe={'error','failure','failed','general','no','such','device','address','available','bad','invalid','value','operation','not','permitted','supported','could','open','unknown','network','host','route','interface','routing','table','vrf','local','remote','resource','busy','access','denied','packet','too','large','fragmentation','needed','required','unavailable','connection','refused','reset','terminated','system','internal','unrecognized','request','timed','out','icmp','reply','received','destination','administratively','prohibited','socket','source','protocol','argument','parameter','parameters','check','name','resolve','resolved','unrecognized','limited','permission','problem','wrong','interface','specified','found'}
+                words=re.findall(r'[a-z]+',status)
+                diagnostic=' '.join(w if w in safe else '[redacted]' for w in words[:12])
+                if diagnostic:other_words[diagnostic]=other_words.get(diagnostic,0)+1
     # RouterOS API provides cumulative counts on probe rows; require
     # actual matching echo rows, not merely a count or a tunnel handshake.
     sent=[int(r['sent']) for r in result if r.get('sent') in ('0','1','2')]
@@ -466,7 +498,7 @@ def ping_probe(call,table,source,measure,auto_guard=None,wire=None,label='ICMP_V
     confirmed=len(replies)
     emit('PING_RESULT',{'probe':label,'status':'ECHO_REPLY' if confirmed else 'NO_ECHO_PROVEN',
           'replies':confirmed,'sent_reported':max(sent,default=None),
-          'received_reported':max(reported,default=None),'statuses':statuses})
+          'received_reported':max(reported,default=None),'statuses':statuses,'other_status_words':other_words})
     return confirmed
 def counter(r,k):
     try:return int(r.get(k,'0'))
@@ -474,7 +506,7 @@ def counter(r,k):
 # Only the pilot-owned route/table are read and potentially corrected.
 # RouterOS defaults an unqualified gateway lookup to main. Never route
 # through main to force this test: only the same WG interface in its VRF.
-ROUTE_DIAG='comment,dst-address,gateway,routing-table,pref-src,local-address,disabled,dynamic,active,inactive,invalid,immediate-gw,scope,target-scope,distance,static,unreachable,filtered,contribution,afi,blackhole,ecmp'
+ROUTE_DIAG='comment,dst-address,gateway,routing-table,pref-src,local-address,disabled,dynamic,active,inactive,invalid,immediate-gw,scope,target-scope,distance,static,unreachable,filtered,contribution,afi,blackhole,ecmp,connect'
 def age_seconds(value):
     if not isinstance(value,str) or not value:return None
     m=re.fullmatch(r'(?:(\d+)d)?(\d+):(\d{2}):(\d{2})(?:\.\d+)?',value)
@@ -540,6 +572,45 @@ def route_state(reader,items,anchor,peer):
             'rx':counter(peer,'rx') if peer else 0,'tx':counter(peer,'tx') if peer else 0,
             'pref_src_configured':bool(ip and ip.get('pref-src')==a['match'].get('pref-src') and a['match'].get('pref-src')),'pref_src_rib_proven':bool(rib and rib.get('pref-src')==a['match'].get('pref-src') and a['match'].get('pref-src')),'pref_src_expected_or_unset':bool(ip and rib and all(r.get('pref-src') in (None,'','0.0.0.0',a['match'].get('pref-src')) for r in (ip,rib))),'fib_flag_proven':fib_ok,'rib_active_proven':rib_active,'active_proven':active,'qualified_gateway_retry_allowed':retry}
     return active,retry,report
+def connected_route_state(reader,items,anchor,peer):
+    """Native connected /32 to the test destination, not a static route.
+    The only address is the profile /32 and its network is the remote host.
+    No dynamic route may be edited or removed directly.
+    """
+    a=items[3];wire=items[0]['match']['name'];table=items[1]['match']['name']
+    source=str(ipaddress.IPv4Interface(a['match']['address']).ip);target=DEST+'/32'
+    need(a['match'].get('network')==DEST and not a.get('network_pending'),'CONNECTED_NETWORK_UNPROVEN')
+    addr=query_object(reader,a)
+    addr_ok=bool(match(a,addr) and addr.get('network')==DEST and addr.get('vrf')==table and addr.get('actual-interface')==wire and not on(addr.get('invalid')) and not on(addr.get('disabled')))
+    tab=exact_projection(reader,'/routing/table/','name,fib,dynamic,disabled,invalid,used','name',table)
+    fib_ok=bool(tab and switch_set(tab,'fib') and not switch_set(tab,'invalid') and not switch_set(tab,'disabled'))
+    vrfs=rows(reader,VRF,FIELDS[VRF]);v=next((r for r in vrfs if r.get('name')==table),None)
+    vrf_ok=bool(len(vrfs)==2 and match(items[1],v) and vrfs[0]==v and not on(v.get('disabled')) and vrfs[1].get('.id')==anchor and vrfs[1].get('name')=='main' and vrfs[1].get('interfaces')=='all')
+    iface=exact_projection(reader,'/interface/','name,type,disabled,running','name',wire)
+    iface_ok=bool(iface and iface.get('.id')==items[0]['id'] and iface.get('type')=='wg' and off(iface.get('disabled')) and on(iface.get('running')))
+    candidates=[]
+    for path in (ROUTE,'/routing/route/'):
+        candidates.append([r for r in rows(reader,path,ROUTE_DIAG,['?routing-table='+table,'?dst-address='+target,'?#&']) if r.get('routing-table')==table and r.get('dst-address')==target])
+    ip,rib=(rs[0] if len(rs)==1 else None for rs in candidates)
+    def path_ok(r):
+        return bool(r and r.get('gateway') in (wire,wire+'@'+table) and r.get('immediate-gw','') in ('',wire,wire+'@'+table,DEST+'%'+wire,DEST+'%'+wire+'@'+table) and not any(switch_set(r,k) for k in ('static','disabled','inactive','invalid','unreachable','filtered','blackhole','ecmp')) and not off(r.get('active')) and r.get('contribution') in (None,'','active') and r.get('distance')=='0' and r.get('scope') in (None,'','10') and (switch_set(r,'connect') or (on(r.get('dynamic')) and r.get('scope')=='10')))
+    local_forms=(source,source+'/32',source+'%'+wire,source+'%'+wire+'@'+table,source+'@'+table)
+    source_ok=bool(ip and rib and all(r.get('local-address') in (None,'',*local_forms) and r.get('pref-src') in (None,'','0.0.0.0',source) for r in (ip,rib)))
+    rib_active=bool(rib and (switch_set(rib,'active') or rib.get('contribution')=='active') and rib.get('immediate-gw') in (wire,wire+'@'+table,DEST+'%'+wire,DEST+'%'+wire+'@'+table))
+    active=bool(addr_ok and fib_ok and vrf_ok and iface_ok and path_ok(ip) and path_ok(rib) and rib_active and source_ok)
+    def show(r):
+        return {k:r[k] for k in ROUTE_DIAG.split(',') if r and k in r and k not in ('local-address','pref-src')}
+    report={'route_mode':'CONNECTED_P2P','ip_route':show(ip),'rib_route':show(rib),'ip_candidates':len(candidates[0]),'rib_candidates':len(candidates[1]),'address_network_exact':addr_ok,'fib_flag_proven':fib_ok,'vrf_order_and_membership':vrf_ok,'interface_running':iface_ok,'rib_active_proven':rib_active,'connected_source_proven':bool(active and source_ok),'local_address_readback':bool(ip and rib and any(r.get('local-address') in local_forms for r in (ip,rib))),'active_proven':active,'fresh_handshake_age_seconds':age_seconds(peer.get('last-handshake')) if peer else None}
+    return active,False,report
+
+def prove_connected_route(reader,items,anchor,peer):
+    for i in range(4):
+        active,_,report=connected_route_state(reader,items,anchor,peer)
+        emit('CONNECTED_ROUTE_DIAGNOSTIC',dict(report,attempt=i+1))
+        if active:return
+        if i<3:time.sleep(2)
+    raise ValueError('CONNECTED_ROUTE_INACTIVE_OR_UNPROVEN')
+
 def wait_route(reader,items,anchor,peer,phase,attempts=5):
     for i in range(attempts):
         active,retry,report=route_state(reader,items,anchor,peer)
@@ -660,8 +731,9 @@ def auto_source_scope(reader,items,anchor,peer,source,report=False):
     # with the expected preferred source (or default interface source),
     # and no main fallback.
     wire=items[0]['match']['name'];table=items[1]['match']['name']
-    active,_,d=route_state(reader,items,anchor,peer)
-    need(active and d['pref_src_expected_or_unset'] and items[4]['match'].get('pref-src')==source,'AUTO_SOURCE_ROUTE_UNPROVEN')
+    connected=items[3]['match'].get('network')==DEST
+    active,_,d=(connected_route_state if connected else route_state)(reader,items,anchor,peer)
+    need(active and (d['connected_source_proven'] if connected else d['pref_src_expected_or_unset'] and items[4]['match'].get('pref-src')==source),'AUTO_SOURCE_ROUTE_UNPROVEN')
     addrs=[r for r in rows(reader,ADDR,'address,interface,actual-interface,vrf,disabled,invalid')
            if r.get('vrf')==table or r.get('interface')==wire or r.get('actual-interface')==wire]
     need(len(addrs)==1 and addrs[0].get('address')==source+'/32' and addrs[0].get('interface')==wire and addrs[0].get('actual-interface')==wire and addrs[0].get('vrf')==table and not on(addrs[0].get('disabled')) and not on(addrs[0].get('invalid')),'AUTO_SOURCE_ADDRESS_SCOPE')
@@ -683,7 +755,7 @@ def auto_source_scope(reader,items,anchor,peer,source,report=False):
     rules=rows(reader,'/routing/rule/','disabled,dynamic')
     need(not any(not on(r.get('disabled')) and not on(r.get('dynamic')) for r in rules),'ROUTING_RULE_REVIEW')
     if report:
-        emit('SOURCE_PATH',{'preferred_source_proven':d['pref_src_configured'] and d['pref_src_rib_proven'],'only_owned_ipv4_source':True,'vrf_no_main_fallback':True,'owned_destination_routes':len(dest),'source_local_routes':len(local),'source_local_route_active':any(on(r.get('active')) for r in local),'source_local_address_present':any(bool(r.get('local-address')) for r in local)})
+        emit('SOURCE_PATH',{'route_mode':'CONNECTED_P2P' if connected else 'STATIC','connected_source_proven':d.get('connected_source_proven',False),'preferred_source_proven':d.get('pref_src_configured',False) and d.get('pref_src_rib_proven',False),'only_owned_ipv4_source':True,'vrf_no_main_fallback':True,'owned_destination_routes':len(dest),'source_local_routes':len(local),'source_local_route_active':any(on(r.get('active')) for r in local),'source_local_address_present':any(bool(r.get('local-address')) for r in local)})
 def local_path_snapshot(reader):
     # Read-only counters. Global firewall counters include unrelated traffic;
     # they are a clue, never proof that a particular pilot packet was dropped.
@@ -738,22 +810,19 @@ def job(version,peer,binding,base_journal,reader,call):
     used={r.get('listen-port') for r in existing}
     listen=next(n for n in range(49152+secrets.randbelow(12000),65536) if str(n) not in used)
     tag='g81wp'+secrets.token_hex(4)
-    items=plan(tag,private,server,address,endpoint,port,listen)
+    items=plan(tag,private,server,address,endpoint,port,listen,connected=True)
     need(not any(query_object(reader,a) for a in items),'PILOT_COLLISION')
-    j={'schema':1,'binding':binding,'peer':peer,'tag':tag,'items':items,'route_gateway_request':tag+'w@'+tag+'v'}
+    j={'schema':1,'binding':binding,'peer':peer,'tag':tag,'items':items,'route_mode':'CONNECTED_P2P'}
     journal.save(j)
-    emit('PREFLIGHT',{'router':NAME,'wan_interface':wan,'isolated_vrf':True,'profile_reused':True,'customer_policy_edits':0})
+    emit('PREFLIGHT',{'router':NAME,'wan_interface':wan,'isolated_vrf':True,'profile_reused':True,'customer_policy_edits':0,'route_mode':'CONNECTED_P2P'})
     result=False;stage='ADD';connection_interrupted=False
     try:
-        for a in items:
+        for a in items[:4]:
             stage='ADD_'+('WG' if a['path']==WG else 'VRF' if a['path']==VRF else 'PEER' if a['path']==PEERS else 'ADDRESS' if a['path']==ADDR else 'ROUTE')
             f=dict(a['match'])
             if a['path']==WG:
                 del f['public-key'];f.update({'private-key':private,'disabled':'yes'})
             elif a['path']==VRF:f['place-before']=anchor
-            elif a['path']==ROUTE:
-                # The previous live OPSS run proved this exact qualifier.
-                f['gateway']=j['route_gateway_request']
             a['attempted']=True;journal.save(j)
             reply=call(cmd(a['path'],'add',f))
             ret=[r.get('ret') for r in reply if OID.fullmatch(r.get('ret',''))]
@@ -763,6 +832,9 @@ def job(version,peer,binding,base_journal,reader,call):
             need(match(a,got),'OBJECT_READBACK')
             if a['path']==WG:need(on(got.get('disabled')),'WG_INITIAL_DISABLED_NOT_PROVEN')
             a['id']=got['.id'];journal.save(j)
+            if a['path']==ADDR:
+                need(got.get('network')==DEST,'CONNECTED_NETWORK_READBACK')
+                a['network_pending']=False;journal.save(j)
             if a['path']==WG:
                 j['recovery_first_add']=True;journal.save(j)
                 need(orphan_wg_proven(j,a,got,reader),'NEW_WG_DEPENDENCY_REVIEW')
@@ -785,7 +857,7 @@ def job(version,peer,binding,base_journal,reader,call):
         platform=rows(reader,'/system/resource/','version,board-name')
         need(len(platform)==1,'PLATFORM_READBACK')
         emit('PLATFORM',{'version':platform[0].get('version'),'board':platform[0].get('board-name')})
-        prove_route(reader,call,items,anchor,q,j,journal)
+        prove_connected_route(reader,items,anchor,q)
         q=query_object(reader,items[2])
         need(match(items[2],q) and fresh_peer(q,endpoint,port),'WARP_HANDSHAKE_NOT_FRESH')
         emit('HANDSHAKE',{'router':NAME,'wireguard':True,'outer_socket_vrf':'main','isolated_ipv4_route':True})
@@ -800,7 +872,6 @@ def job(version,peer,binding,base_journal,reader,call):
             return (counter(r,'rx'),counter(r,'tx'))+counts
         stage='SOURCE_PATH_PROOF'
         local_path_snapshot(reader)
-        set_preferred_source(reader,call,items,anchor,q,j,journal,source)
         def guard():
             auto_source_scope(reader,items,anchor,query_object(reader,items[2]),source)
         auto_source_scope(reader,items,anchor,query_object(reader,items[2]),source,report=True)
@@ -816,13 +887,13 @@ def job(version,peer,binding,base_journal,reader,call):
         except FetchRejected:
             local_path_snapshot(reader)
             raise
-        active,_,post=route_state(reader,items,anchor,q)
+        active,_,post=connected_route_state(reader,items,anchor,q)
         emit('ROUTE_DIAGNOSTIC',dict(post,phase='POST_TRACE'))
         need(active,'POST_TRACE_ROUTE_NOT_PROVEN')
         q=query_object(reader,items[2])
         need(match(items[2],q) and fresh_peer(q,endpoint,port),'POST_TRACE_HANDSHAKE_NOT_FRESH')
         need(counter(q,'rx')>rx and counter(q,'tx')>tx,'WARP_PACKET_DELTA')
-        emit('PROOF',{'router':NAME,'cloudflare_warp_trace':True,'tls_validated':True,'wireguard_packet_delta':True,'customer_forwarding':False,'udp_stun_router_client':'NOT_TESTED','ipv6_router_client':'NOT_TESTED'})
+        emit('PROOF',{'router':NAME,'cloudflare_warp_trace':True,'tls_validated':True,'wireguard_packet_delta':True,'route_mode':'CONNECTED_P2P','customer_forwarding':False,'udp_stun_router_client':'NOT_TESTED','ipv6_router_client':'NOT_TESTED'})
         result=True
     except (TimeoutError,ConnectionError,OSError):
         # A timed-out API sentence may still arrive afterwards. Never send
