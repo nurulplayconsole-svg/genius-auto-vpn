@@ -46,6 +46,19 @@ def plan(port='5222'):
        [src],['g8125-0123456789ab']),['g8125-0123456789ab'])
 
 class TestRuntime(unittest.TestCase):
+    def test_persisted_command_order(self):
+        for k,fields in plan()['resources']:
+            cmd=f.words(k,'add',fields)
+            for anchor in ([None,'*A0'] if k in ('FILTER','MANGLE') else [None]):
+                args=dict(fields)
+                if anchor:args['place-before']=anchor
+                cmd=f.words(k,'add',args)
+                j={'failover81':{'schema':1,'tag':plan()['tag'],'phase':'PREPARE',
+                    'items':[{'kind':k,'fields':fields,'id':None}],
+                    'pending':{'kind':k,'op':'add','key':f.key(k,fields),'words':cmd}}}
+                persisted=json.loads(json.dumps(j,sort_keys=True))
+                self.assertTrue(f.permit(persisted,cmd),k)
+                self.assertFalse(f.permit(persisted,cmd+['=disabled=no']))
     def test_contract_and_script(self):
         for v in (6,7):
             s=strict_script('g81fg0123456789ab',v,['g8125-0123456789ab'])
