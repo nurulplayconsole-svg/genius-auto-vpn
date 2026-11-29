@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""OPSS-only direct IPv4 WARP proof: narrow temporary VRF, no LAN forwarding.
+"""Direct IPv4 WARP proof: OPSS baseline or explicit OASIS firmware comparison.
 
 Reuse the single owner-approved test profile. Never edit existing resources,
 firewall, LAN policy or global routing tables. Journal every add before issuing
 it and withdraw exact owned objects, including after a lost API response.
 """
-import base64, configparser, contextlib, ipaddress, json, os, re, secrets, shutil, subprocess, sys, tempfile, time
+import base64, configparser, contextlib, fcntl, ipaddress, json, os, re, secrets, shutil, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 import source_failover_cleanup_exact81 as exact
 from source_manual_audit81 import code
@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 HERE=Path(__file__).resolve().parent
 NAME='OPSS'
 PEER='10.253.246.8'
+COMPARE=False
 DEST='1.1.1.1'
 WG='/interface/wireguard/'
 PEERS=WG+'peers/'
@@ -43,7 +44,7 @@ WORKER_STARTED=time.monotonic()
 @contextlib.contextmanager
 def pilot_lock(factory,seconds=60):
     per_router=getattr(factory,'__self__',None) is not None
-    label='OPSS_ROUTER' if per_router else 'MONITOR'
+    label=NAME+'_ROUTER' if per_router else 'MONITOR'
     now=time.monotonic();began=now
     end=min(now+(600 if per_router else 150),WORKER_STARTED+720)
     next_report=now
@@ -470,11 +471,14 @@ def ping_probe(call,table,source,measure,auto_guard=None,wire=None,label='ICMP_V
     other_words={}
     replies=set()
     for r in result:
-        status=r.get('status','').lower()
+        status=r.get('status','').strip().lower()
         if r.get('host')==DEST and not status and r.get('time') and r.get('seq') in ('0','1'):
             replies.add(r["seq"])
         if status:
-            reason=('SOCKET_CREATE_FAILED' if 'could not make socket' in status or 'socket' in status else
+            reason=('PACKET_REJECTED' if status=='packet rejected' else
+                   'PACKET_DROPPED' if status=='packet dropped' else
+                   'PACKET_DISCARDED' if status=='packet discarded' else
+                   'SOCKET_CREATE_FAILED' if 'could not make socket' in status or 'socket' in status else
                    'SOURCE_BIND_FAILED' if 'bind' in status or 'source address' in status or 'cannot assign' in status else
                    'TIMEOUT' if 'timeout' in status else
                    'UNREACHABLE' if 'unreachable' in status or 'no route' in status else
@@ -776,6 +780,43 @@ def local_path_snapshot(reader):
     rp=ips[0].get('rp-filter') if len(ips)==1 else None
     emit('LOCAL_PATH_READONLY',{'rp_filter':rp if rp in ('no','loose','strict') else 'UNAVAILABLE','chains':result,'global_counters_not_packet_attribution':True})
 
+def select_target(args):
+    global NAME,PEER,COMPARE
+    need(args in ([],['--compare-oasis'],['--worker'],['--worker','--compare-oasis']),'INVALID_ARGUMENTS')
+    COMPARE='--compare-oasis' in args
+    NAME,PEER=('OASIS','10.253.246.4') if COMPARE else ('OPSS','10.253.246.8')
+    return '--worker' in args
+
+def pilot_platform(reader):
+    r=rows(reader,'/system/resource/','version,board-name')
+    need(len(r)==1 and r[0].get('version') and r[0].get('board-name'),'PLATFORM_READBACK')
+    if COMPARE:
+        need(re.fullmatch(r'7\.24\.7(?: \((?:long-term|stable)\))?',r[0]['version']),'COMPARISON_FIRMWARE_NOT_7_24_7')
+        emit('COMPARISON_FIRMWARE',{'router':NAME,'version':r[0]['version'],'board':r[0]['board-name'],'opss_baseline':'7.24.5','firmware_upgrade':False})
+    return r[0]
+
+def check_profile_journals(root=Path('/var/lib/genius-auto-vpn-r18/r55-fleet')):
+    # Any unwithdrawn pilot on another router blocks sharing the test identity.
+    need(root.is_dir() and not root.is_symlink(),'PILOT_JOURNAL_ROOT')
+    paths=list(root.glob('*/r81-warp-router-pilot.json'))
+    need(len(paths)<=1,'MULTIPLE_PILOT_JOURNALS')
+    for p in paths:
+        need(not p.parent.is_symlink() and not p.is_symlink() and p.is_file() and p.stat().st_size<=1048576,'PILOT_JOURNAL_PATH')
+        j=json.loads(p.read_text())
+        need(isinstance(j,dict) and j.get('peer')==PEER,'PROFILE_PILOT_ON_OTHER_ROUTER')
+    emit('PROFILE_JOURNAL_SCOPE',{'existing_selected_router_journal':len(paths),'other_router_journals':0})
+
+@contextlib.contextmanager
+def profile_lock():
+    fd=os.open('/run/lock/genius-r81-warp-router-pilot.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        st=os.fstat(fd)
+        need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o077,'PROFILE_LOCK_IDENTITY')
+        try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:raise ValueError('PROFILE_PILOT_BUSY') from None
+        yield
+    finally:os.close(fd)
+
 def job(version,peer,binding,base_journal,reader,call):
     need(version==7 and peer==PEER,'PEER_SCOPE')
     journal=Journal(base_journal.path.with_name('r81-warp-router-pilot.json'))
@@ -796,6 +837,9 @@ def job(version,peer,binding,base_journal,reader,call):
         else:
             cleanup(previous,journal,binding,reader,call)
             emit('RECOVERY_ONLY',True);return False
+    # Confirm firmware before adding any new object; recovering an older
+    # exact journal is allowed above regardless of firmware version.
+    platform=pilot_platform(reader)
     cfg=configparser.ConfigParser(interpolation=None,strict=True)
     cfg.read(Path(os.environ['CREDENTIALS_DIRECTORY'])/'warp-profile')
     i,p=cfg['Interface'],cfg['Peer']
@@ -854,9 +898,8 @@ def job(version,peer,binding,base_journal,reader,call):
             time.sleep(2)
         else:raise ValueError('WARP_HANDSHAKE_TIMEOUT')
         stage='VRF_ROUTE_PROOF'
-        platform=rows(reader,'/system/resource/','version,board-name')
-        need(len(platform)==1,'PLATFORM_READBACK')
-        emit('PLATFORM',{'version':platform[0].get('version'),'board':platform[0].get('board-name')})
+        need(pilot_platform(reader)==platform,'PLATFORM_CHANGED')
+        emit('PLATFORM',{'version':platform.get('version'),'board':platform.get('board-name')})
         prove_connected_route(reader,items,anchor,q)
         q=query_object(reader,items[2])
         need(match(items[2],q) and fresh_peer(q,endpoint,port),'WARP_HANDSHAKE_NOT_FRESH')
@@ -908,19 +951,24 @@ def job(version,peer,binding,base_journal,reader,call):
         if not connection_interrupted:cleanup(j,journal,binding,reader,call)
     return result
 def main():
-    if sys.argv[1:]==['--worker']:
+    if select_target(sys.argv[1:]):
         exact.TARGETS[7]=(NAME,PEER,'unused')
         exact.exchange=exchange
         exact.retry_lock=pilot_lock
         result=exact.run_v7(job)
         need(result,'PILOT_REVIEW')
         print('RESULT=R81_WGCF_DIRECT_ROUTER_IPV4_TLS_PILOT_PASS',flush=True);return
-    need(os.geteuid()==0 and not sys.argv[1:],'ROOT_REQUIRED')
+    need(os.geteuid()==0,'ROOT_REQUIRED')
+    with profile_lock():
+        check_profile_journals()
+        launch()
+
+def launch():
     from source_wgcf_packet_lab81 import safe_profile,resolve4,PROFILE
     from source_failover_probe81 import v7,route_ok
     cfg=safe_profile();endpoint=resolve4(cfg['Peer']['Endpoint'].rsplit(':',1)[0].strip('[]'))
     target=[r for r in v7() if r[1:4]==(NAME,PEER,'g-auto-v7') and r[4] is not None and r[4]<180]
-    need(len(target)==1 and route_ok(7,PEER,'g-auto-v7'),'OPSS_NOT_READY')
+    need(len(target)==1 and route_ok(7,PEER,'g-auto-v7'),'TARGET_NOT_READY')
     profile_pub=pub(cfg['Interface']['PrivateKey'])
     active=subprocess.check_output(['wg','show','all','public-key'],text=True,timeout=5)
     need(profile_pub not in active.split(),'PROFILE_ALREADY_ACTIVE_ON_VPS')
@@ -936,6 +984,7 @@ def main():
           '--property=LoadCredential=monitor-key:/etc/genius-auto-vpn-r18/monitor.key',
           '--property=LoadCredential=warp-profile:'+str(PROFILE),
           '--property=RuntimeMaxSec=1200s','/usr/bin/python3','-B',str(stage/Path(__file__).name),'--worker']
+        if COMPARE:args.append('--compare-oasis')
         # Stream sanitized status as the lock wait proceeds instead of
         # hiding progress for several minutes. Systemd enforces runtime.
         passed=False
