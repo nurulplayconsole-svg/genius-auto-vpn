@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""OPSS-only direct IPv4 WARP proof: narrow temporary VRF, no LAN forwarding.
+
+Reuse the single owner-approved test profile. Never edit existing resources,
+firewall, LAN policy or global routing tables. Journal every add before issuing
+it and withdraw exact owned objects, including after a lost API response.
+"""
+import base64, configparser, ipaddress, json, os, re, secrets, shutil, subprocess, sys, tempfile, time
+from pathlib import Path
+import source_failover_cleanup_exact81 as exact
+from source_manual_audit81 import code
+from r8125_disabled_stage import Journal, OID
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+HERE=Path(__file__).resolve().parent
+NAME='OPSS'
+PEER='10.253.246.8'
+DEST='1.1.1.1'
+WG='/interface/wireguard/'
+PEERS=WG+'peers/'
+VRF='/ip/vrf/'
+ADDR='/ip/address/'
+ROUTE='/ip/route/'
+PATHS=(WG,VRF,PEERS,ADDR,ROUTE)
+FIELDS={
+ WG:'name,comment,public-key,listen-port,mtu,vrf,disabled',
+ VRF:'name,interfaces,disabled',
+ PEERS:'comment,interface,public-key,allowed-address,endpoint-address,endpoint-port,persistent-keepalive,disabled,rx,tx,last-handshake,current-endpoint-address,current-endpoint-port',
+ ADDR:'comment,address,interface,actual-interface,vrf,disabled,dynamic,invalid',
+ ROUTE:'comment,dst-address,gateway,routing-table,disabled,dynamic,active,immediate-gw'
+}
+def need(v,why):
+    if not v:raise ValueError(why)
+def emit(k,d):
+    print('R81_WARP_ROUTER_'+k+'='+json.dumps(d,sort_keys=True),flush=True)
+def on(v):return v in ('true','yes')
+def off(v):return v in ('false','no')
+def cmd(path,op,fields):
+    return [path+op,*['='+k+'='+v for k,v in fields.items()]]
+def exchange(s,words):
+    # Responses to /tool/fetch may carry output in !done rather than !re.
+    # No arbitrary remote text or credentials are included in diagnostics.
+    end=time.monotonic()+(35 if words[0]=='/tool/fetch' else 12)
+    s.settimeout(12);s.sendall(b''.join(exact.encode(len(w.encode()))+w.encode() for w in words)+b'\0')
+    rows=[];total=0;trap=False
+    for _ in range(8194):
+        sentence=[]
+        for _ in range(128):
+            a=exact.readn(s,1,end)[0]
+            n=a if a<128 else ((a&63)<<8)|exact.readn(s,1,end)[0] if a<192 else -1
+            need(0<=n<16384,'API_LENGTH')
+            if not n:break
+            total+=n;need(total<=8*1024*1024,'API_RESPONSE_LIMIT')
+            sentence.append(exact.readn(s,n,end).decode())
+        else:raise ValueError('API_SENTENCE_LIMIT')
+        need(sentence,'API_EMPTY')
+        kind=sentence[0]
+        if kind=='!trap':trap=True;continue
+        if kind=='!empty':continue
+        need(kind in ('!re','!done'),'API_RESPONSE')
+        if kind=='!done':need(not trap,'API_REJECTED')
+        row={}
+        for w in sentence[1:]:
+            need(w.startswith('=') and '=' in w[1:],'API_FIELD')
+            k,v=w[1:].split('=',1);need(k not in row,'API_FIELD')
+            row[k]=v
+        if kind=='!done':
+            need(not (words[0]=='/login' and 'ret' in row),'API_LEGACY_LOGIN')
+            if words[0]=='/tool/fetch' and row:rows.append(row)
+            return rows
+        need(not trap and len(rows)<8192,'API_RESPONSE')
+        rows.append(row)
+    raise ValueError('API_ROWS')
+def pub(private):
+    return base64.b64encode(X25519PrivateKey.from_private_bytes(base64.b64decode(private,validate=True)).public_key().public_bytes(serialization.Encoding.Raw,serialization.PublicFormat.Raw)).decode()
+def rows(reader,path,fields,q=()):
+    return reader(path,'.id,'+fields,list(q))
+def query_object(reader,a):
+    path=a['path'];f=a['match'];key='name' if path in (WG,VRF) else 'comment'
+    return exact.one(rows(reader,path,FIELDS[path],['?'+key+'='+f[key]]),key,f[key])
+def match(a,r):
+    if not r or not OID.fullmatch(r.get('.id','')):return False
+    if a.get('id') and r['.id']!=a['id']:return False
+    if on(r.get('dynamic')):return False
+    for k,v in a['match'].items():
+        w=r.get(k)
+        if k=='allowed-address':
+            try:
+                if {str(ipaddress.ip_network(x.strip())) for x in w.split(',')}!={v}:return False
+            except (ValueError,AttributeError):return False
+        elif k=='gateway':
+            if w not in (v,v+'@'+a['match']['routing-table']):return False
+        elif k=='persistent-keepalive':
+            if w not in ('25s','00:00:25','25'):return False
+        elif w!=v:return False
+    return True
+def best_route(routes,ip):
+    addr=ipaddress.IPv4Address(ip);hits=[]
+    for r in routes:
+        if r.get('routing-table')!='main' or not on(r.get('active')) or on(r.get('disabled')):continue
+        try:n=ipaddress.IPv4Network(r['dst-address'])
+        except (KeyError,ValueError):continue
+        if addr in n:hits.append((n.prefixlen,r))
+    need(bool(hits),'MAIN_OUTER_ROUTE')
+    n=max(x[0] for x in hits)
+    return [r for l,r in hits if l==n]
+def topology(reader,endpoint):
+    vrfs=rows(reader,VRF,FIELDS[VRF])
+    need(len(vrfs)==1 and vrfs[0].get('name')=='main' and vrfs[0].get('interfaces')=='all' and OID.fullmatch(vrfs[0].get('.id','')),'VRF_TOPOLOGY_REVIEW')
+    routes=rows(reader,ROUTE,'dst-address,routing-table,active,disabled,immediate-gw,gateway')
+    outer=best_route(routes,endpoint)
+    need(len(outer)==1,'OUTER_ECMP_REVIEW')
+    gateway=outer[0].get('immediate-gw','')
+    dev=gateway.rsplit('%',1)[-1]
+    interfaces=rows(reader,'/interface/','name,type,disabled,running')
+    iface=[r for r in interfaces if r.get('name')==dev]
+    need(len(iface)==1 and off(iface[0].get('disabled')) and on(iface[0].get('running')),'OUTER_INTERFACE_REVIEW')
+    members=rows(reader,'/interface/list/member/','list,interface,disabled')
+    wan={r.get('interface') for r in members if r.get('list')=='WAN' and not on(r.get('disabled'))}
+    need(dev in wan and iface[0].get('type') in ('ether','vlan','bridge','pppoe-out','bonding','lte'),'OUTER_WAN_NOT_PROVEN')
+    # Conservative: no output policy that might divert the WARP UDP socket.
+    mangle=rows(reader,'/ip/firewall/mangle/','chain,action,disabled')
+    need(not any(not on(r.get('disabled')) and r.get('chain')=='output' and r.get('action') in ('jump','mark-routing','route') for r in mangle),'OUTPUT_POLICY_REVIEW')
+    rules=rows(reader,'/routing/rule/','disabled,dynamic')
+    need(not any(not on(r.get('disabled')) and not on(r.get('dynamic')) for r in rules),'ROUTING_RULE_REVIEW')
+    return vrfs[0]['.id'],dev
+def plan(tag,private,server,address,endpoint,port,listen):
+    wire=tag+'w';table=tag+'v';test=DEST+'/32'
+    items=[
+      (WG,dict(name=wire,comment=tag+'-wg',mtu='1280',vrf='main',**{'listen-port':str(listen),'public-key':pub(private)})),
+      (VRF,dict(name=table,interfaces=wire)),
+      (PEERS,dict(comment=tag+'-peer',interface=wire,**{'public-key':server,'allowed-address':test,'endpoint-address':endpoint,'endpoint-port':str(port),'persistent-keepalive':'25s'})),
+      (ADDR,dict(comment=tag+'-address',address=address,interface=wire)),
+      (ROUTE,dict(comment=tag+'-route',**{'dst-address':test,'gateway':wire,'routing-table':table}))]
+    return [dict(path=p,match=f,id=None,attempted=False) for p,f in items]
+def validate(j,binding):
+    need(j.get('schema')==1 and j.get('binding')==binding and j.get('peer')==PEER,'PILOT_BINDING')
+    tag=j.get('tag','');need(re.fullmatch('g81wp[0-9a-f]{8}',tag),'PILOT_TAG')
+    items=j.get('items',[]);need([a.get('path') for a in items]==list(PATHS),'JOURNAL_SHAPE')
+    names=[a['match'].get('name') for a in items[:2]]
+    need(names==[tag+'w',tag+'v'],'JOURNAL_NAMES')
+    for a,suffix in zip(items,('-wg',None,'-peer','-address','-route')):
+        if suffix:need(a['match'].get('comment')==tag+suffix,'JOURNAL_COMMENT')
+        need(type(a.get('attempted')) is bool and (a.get('id') is None or bool(OID.fullmatch(a['id']))),'JOURNAL_ID')
+    # Validate shape and exact narrow scope even when recovering after timeout.
+    need(items[1]['match']=={'name':tag+'v','interfaces':tag+'w'},'JOURNAL_VRF')
+    need(items[4]['match']=={'comment':tag+'-route','dst-address':DEST+'/32','gateway':tag+'w','routing-table':tag+'v'},'JOURNAL_ROUTE')
+    need(items[2]['match'].get('allowed-address')==DEST+'/32' and items[2]['match'].get('interface')==tag+'w' and items[3]['match'].get('interface')==tag+'w','JOURNAL_SCOPE')
+    return items
+def cleanup(j,journal,binding,reader,call):
+    items=validate(j,binding)
+    removed=0
+    for a in reversed(items):
+        if not a['attempted']:continue
+        got=query_object(reader,a)
+        if got:
+            need(match(a,got),'CLEANUP_IDENTITY_REVIEW')
+            # VRF must not acquire unrelated members during the short test.
+            call(cmd(a['path'],'remove',{'.id':got['.id']}))
+            need(query_object(reader,a) is None,'CLEANUP_READBACK')
+            removed+=1
+        a['attempted']=False;journal.save(j)
+    for a in items:need(query_object(reader,a) is None,'CLEANUP_REMAINING')
+    journal.path.unlink()
+    emit('CLEANUP',{'removed':removed,'remaining':0,'router':NAME})
+def fetch(call,table,source):
+    result=call(['/tool/fetch','=url=https://1.1.1.1/cdn-cgi/trace','=address=@'+table,
+        '=src-address='+source,'=check-certificate=yes-without-crl','=output=user','=http-max-redirect-count=0','=duration=12s'])
+    need(any(r.get('status')=='finished' for r in result),'FETCH_NOT_FINISHED')
+    data=[r['data'] for r in result if 'data' in r]
+    need(len(data)==1 and len(data[0])<=4096,'FETCH_RESPONSE_REVIEW')
+    trace=dict(l.split('=',1) for l in data[0].splitlines() if '=' in l)
+    need(trace.get('warp') in ('on','plus') and ipaddress.IPv4Address(trace.get('ip','')).is_global,'CLOUDFLARE_TRACE_NOT_WARP')
+    return True
+def counter(r,k):
+    try:return int(r.get(k,'0'))
+    except ValueError:raise ValueError('PEER_COUNTER_FORMAT')
+def job(version,peer,binding,base_journal,reader,call):
+    need(version==7 and peer==PEER,'PEER_SCOPE')
+    journal=Journal(base_journal.path.with_name('r81-warp-router-pilot.json'))
+    previous=journal.load()
+    if previous:
+        cleanup(previous,journal,binding,reader,call)
+        emit('RECOVERY_ONLY',True);return False
+    cfg=configparser.ConfigParser(interpolation=None,strict=True)
+    cfg.read(Path(os.environ['CREDENTIALS_DIRECTORY'])/'warp-profile')
+    i,p=cfg['Interface'],cfg['Peer']
+    private=i['PrivateKey'];address=str(ipaddress.IPv4Interface(i['Address'].split(',')[0].strip()))
+    need(ipaddress.IPv4Interface(address).network.prefixlen==32,'PROFILE_SCOPE')
+    server=p['PublicKey'];endpoint=(HERE/'warp-endpoint').read_text().strip()
+    port=int(p['Endpoint'].rsplit(':',1)[1])
+    anchor,wan=topology(reader,endpoint)
+    existing=rows(reader,WG,'name,public-key,listen-port')
+    need(not any(r.get('public-key')==pub(private) for r in existing),'PROFILE_ALREADY_ON_ROUTER')
+    need(not any(ipaddress.IPv4Interface(r['address']).ip==ipaddress.IPv4Interface(address).ip for r in rows(reader,ADDR,'address') if r.get('address')),'PROFILE_ADDRESS_COLLISION')
+    used={r.get('listen-port') for r in existing}
+    listen=next(n for n in range(49152+secrets.randbelow(12000),65536) if str(n) not in used)
+    tag='g81wp'+secrets.token_hex(4)
+    items=plan(tag,private,server,address,endpoint,port,listen)
+    need(not any(query_object(reader,a) for a in items),'PILOT_COLLISION')
+    j={'schema':1,'binding':binding,'peer':peer,'tag':tag,'items':items}
+    journal.save(j)
+    emit('PREFLIGHT',{'router':NAME,'wan_interface':wan,'isolated_vrf':True,'profile_reused':True,'customer_policy_edits':0})
+    result=False;stage='ADD'
+    try:
+        for a in items:
+            stage='ADD_'+('WG' if a['path']==WG else 'VRF' if a['path']==VRF else 'PEER' if a['path']==PEERS else 'ADDRESS' if a['path']==ADDR else 'ROUTE')
+            f=dict(a['match'])
+            if a['path']==WG:
+                del f['public-key'];f.update({'private-key':private,'disabled':'yes'})
+            elif a['path']==VRF:f['place-before']=anchor
+            a['attempted']=True;journal.save(j)
+            call(cmd(a['path'],'add',f))
+            got=query_object(reader,a)
+            need(match(a,got),'OBJECT_READBACK')
+            a['id']=got['.id'];journal.save(j)
+        # VRF membership must be first, main retains its original all rule.
+        v=rows(reader,VRF,FIELDS[VRF])
+        need(len(v)==2 and v[0].get('name')==tag+'v' and v[1].get('.id')==anchor and v[1].get('interfaces')=='all','VRF_ORDER')
+        stage='ENABLE_WG'
+        call(cmd(WG,'set',{'.id':items[0]['id'],'disabled':'no'}))
+        need(off(query_object(reader,items[0]).get('disabled')),'WG_ENABLE_READBACK')
+        a=query_object(reader,items[3])
+        need(a.get('vrf')==tag+'v' and a.get('actual-interface')==tag+'w' and not on(a.get('invalid')),'ADDRESS_VRF_READBACK')
+        stage='HANDSHAKE'
+        for _ in range(16):
+            q=query_object(reader,items[2])
+            if q and q.get('current-endpoint-address')==endpoint and q.get('current-endpoint-port')==str(port) and q.get('last-handshake') not in ('',None,'never'):break
+            time.sleep(2)
+        else:raise ValueError('WARP_HANDSHAKE_TIMEOUT')
+        need(on(query_object(reader,items[4]).get('active')),'VRF_ROUTE_INACTIVE')
+        emit('HANDSHAKE',{'router':NAME,'wireguard':True,'outer_socket_vrf':'main','isolated_ipv4_route':True})
+        stage='TLS_TRACE'
+        rx,tx=counter(q,'rx'),counter(q,'tx')
+        fetch(call,tag+'v',str(ipaddress.IPv4Interface(address).ip))
+        q=query_object(reader,items[2])
+        need(counter(q,'rx')>rx and counter(q,'tx')>tx,'WARP_PACKET_DELTA')
+        emit('PROOF',{'router':NAME,'cloudflare_warp_trace':True,'tls_validated':True,'wireguard_packet_delta':True,'customer_forwarding':False,'udp_stun_router_client':'NOT_TESTED','ipv6_router_client':'NOT_TESTED'})
+        result=True
+    except (TimeoutError,ConnectionError,OSError):
+        emit('STAGE_REVIEW',{'stage':stage,'reason':'API_CONNECTION_INTERRUPTED'})
+    except Exception as e:
+        emit('STAGE_REVIEW',{'stage':stage,'reason':code(e)})
+    finally:
+        cleanup(j,journal,binding,reader,call)
+    return result
+def main():
+    if sys.argv[1:]==['--worker']:
+        exact.TARGETS[7]=(NAME,PEER,'unused')
+        exact.exchange=exchange
+        result=exact.run_v7(job)
+        need(result,'PILOT_REVIEW')
+        print('RESULT=R81_WGCF_DIRECT_ROUTER_IPV4_TLS_PILOT_PASS',flush=True);return
+    need(os.geteuid()==0 and not sys.argv[1:],'ROOT_REQUIRED')
+    from source_wgcf_packet_lab81 import safe_profile,resolve4,PROFILE
+    from source_failover_probe81 import v7,route_ok
+    cfg=safe_profile();endpoint=resolve4(cfg['Peer']['Endpoint'].rsplit(':',1)[0].strip('[]'))
+    target=[r for r in v7() if r[1:4]==(NAME,PEER,'g-auto-v7') and r[4] is not None and r[4]<180]
+    need(len(target)==1 and route_ok(7,PEER,'g-auto-v7'),'OPSS_NOT_READY')
+    profile_pub=pub(cfg['Interface']['PrivateKey'])
+    active=subprocess.check_output(['wg','show','all','public-key'],text=True,timeout=5)
+    need(profile_pub not in active.split(),'PROFILE_ALREADY_ACTIVE_ON_VPS')
+    with tempfile.TemporaryDirectory(prefix='genius-warp-router-',dir='/run') as tmp:
+        stage=Path(tmp);stage.chmod(0o755)
+        for f in HERE.glob('*.py'):
+            shutil.copyfile(f,stage/f.name);(stage/f.name).chmod(0o644)
+        (stage/'warp-endpoint').write_text(endpoint+'\n');(stage/'warp-endpoint').chmod(0o644)
+        args=['systemd-run','--quiet','--wait','--pipe','--collect',
+          '--property=User=geniusautovpn5','--property=Group=geniusautovpn5','--property=NoNewPrivileges=yes',
+          '--property=ProtectSystem=strict','--property=ProtectHome=yes','--property=PrivateTmp=yes',
+          '--property=ReadWritePaths=/var/lib/genius-auto-vpn-r18',
+          '--property=LoadCredential=monitor-key:/etc/genius-auto-vpn-r18/monitor.key',
+          '--property=LoadCredential=warp-profile:'+str(PROFILE),
+          '--property=RuntimeMaxSec=300s','/usr/bin/python3','-B',str(stage/Path(__file__).name),'--worker']
+        p=subprocess.run(args,capture_output=True,text=True,timeout=320)
+        for l in p.stdout.splitlines():
+            if l.startswith(('R81_WARP_ROUTER_','R81_EXACT_CLEANUP_API_CONNECTED=','RESULT=')):print(l,flush=True)
+        need(p.returncode==0 and 'RESULT=R81_WGCF_DIRECT_ROUTER_IPV4_TLS_PILOT_PASS' in p.stdout,'DIRECT_PILOT_REVIEW')
+if __name__=='__main__':
+    os.umask(0o077)
+    try:main()
+    except Exception as e:
+        emit('REVIEW',code(e));sys.exit(1)
+    finally:
+        if '--worker' not in sys.argv:print('CUSTOMER_ROUTING_WRITES=0; VPS_FIREWALL_WRITES=0; VPN_SERVICE_RESTARTS=0; NEW_WARP_REGISTRATIONS=0; PRIVATE_KEYS_PRINTED=NO',flush=True)
