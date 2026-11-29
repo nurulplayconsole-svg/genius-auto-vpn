@@ -134,31 +134,66 @@ def report_match(a,r):
           'disabled':on(r.get('disabled')) if r and 'disabled' in r else None,
           'socket_vrf_defaulted':bool(r and r.get('_socket_vrf_defaulted'))})
 def orphan_wg_proven(j,a,r,reader):
-    """Recover only the disabled first-add orphan from the earlier revision.
-    Name/comment/correct key, or name/comment/port/MTU, plus independent
-    interface ID, no resource referencing it. No arbitrary prefix cleanup."""
-    if [b['attempted'] for b in j['items']] != [True,False,False,False,False]:return False
-    if a['path']!=WG or not r or not OID.fullmatch(r.get('.id','')) or not on(r.get('disabled')):return False
+    """Only the exact disabled first-add object. Ignore proven automatically
+    generated link-local state and built-in dynamic list membership, never a
+    manually configured or unknown dependency. Emit every blocker category.
+    """
+    def blocked(reason):
+        emit('DEPENDENCY_REVIEW',{'reason':reason});return False
+    if [b['attempted'] for b in j['items']] != [True,False,False,False,False]:return blocked('JOURNAL_STAGE')
+    if a['path']!=WG or not r or not OID.fullmatch(r.get('.id','')) or not on(r.get('disabled')):return blocked('WG_DISABLED_ID')
     f=a['match'];name=f['name'];oid=r['.id']
-    if a.get('id') and oid!=a['id']:return False
-    if any(r.get(k)!=f[k] for k in ('name','comment')):return False
-    if r.get('vrf')!='main' or on(r.get('dynamic')):return False
+    if a.get('id') and oid!=a['id']:return blocked('WG_ID')
+    if any(r.get(k)!=f[k] for k in ('name','comment')):return blocked('WG_NAME_COMMENT')
+    if r.get('vrf')!='main' or on(r.get('dynamic')):return blocked('WG_VRF_OR_DYNAMIC')
     key_ok=r.get('public-key')==f['public-key']
     port_mtu_ok=all(r.get(k)==f[k] for k in ('listen-port','mtu'))
-    if not (key_ok or port_mtu_ok):return False
-    # The old preflight recorded only main. A changed VRF may mean another
-    # administrator has assigned the interface; never detach it in that case.
+    if not (key_ok or port_mtu_ok):return blocked('WG_OWNERSHIP')
     vrfs=rows(reader,VRF,FIELDS[VRF])
-    if len(vrfs)!=1 or vrfs[0].get('name')!='main' or vrfs[0].get('interfaces')!='all':return False
+    if len(vrfs)!=1 or vrfs[0].get('name')!='main' or vrfs[0].get('interfaces')!='all':return blocked('VRF_TOPOLOGY')
     def refers(value):return any(x.strip().lstrip('!') in (name,oid) for x in value.split(','))
-    for path,field in ((PEERS,'interface'),(ADDR,'interface'),('/ipv6/address/','interface'),('/interface/list/member/','interface'),('/interface/bridge/port/','interface'),('/routing/rule/','interface')):
-        if any(refers(r.get(field,'')) for r in rows(reader,path,field)):return False
-    for r0 in rows(reader,ROUTE,'gateway,immediate-gw'):
-        if any(name in r0.get(k,'') or oid==r0.get(k) for k in ('gateway','immediate-gw')):return False
+    blockers=[];automatic=[]
+    def add(kind,detail,allowed=False):
+        (automatic if allowed else blockers).append(dict(kind=kind,**detail))
+    # RouterOS automatically owns per-interface link-local IPv6 addresses.
+    # Require both dynamic and IPv6 link-local /64 before allowing removal
+    # of the interface to retire this kernel-generated address.
+    for path,field in ((PEERS,'interface'),(ADDR,'interface'),('/interface/bridge/port/','interface'),('/routing/rule/','interface')):
+        for row in rows(reader,path,field):
+            if refers(row.get(field,'')):add(path,{'reference':True})
+    for row in rows(reader,'/ipv6/address/','interface,address,dynamic,link-local,disabled,invalid'):
+        if not refers(row.get('interface','')):continue
+        try:
+            address=ipaddress.IPv6Interface(row.get('address',''))
+            local=address.ip.is_link_local and address.network.prefixlen==64 and address.network==ipaddress.IPv6Network('fe80::/64')
+        except ValueError:local=False
+        generated=on(row.get('dynamic')) and local and row.get('link-local') not in ('false','no')
+        add('IPv6-address',{'dynamic':on(row.get('dynamic')),'link_local_64':local,'disabled':on(row.get('disabled'))},generated)
+    for row in rows(reader,'/interface/list/member/','interface,list,dynamic,disabled'):
+        if not refers(row.get('interface','')):continue
+        builtin=row.get('list') in ('all','static','dynamic')
+        generated=on(row.get('dynamic')) and builtin
+        add('interface-list',{'builtin':builtin,'dynamic':on(row.get('dynamic')),'disabled':on(row.get('disabled'))},generated)
+    for row in rows(reader,ROUTE,'gateway,immediate-gw,dynamic,dst-address'):
+        if any(name in row.get(k,'') or oid==row.get(k) for k in ('gateway','immediate-gw')):
+            add('IPv4-route',{'dynamic':on(row.get('dynamic'))})
     for menu in ('filter','mangle','nat','raw'):
         for rule in rows(reader,'/ip/firewall/'+menu+'/','in-interface,out-interface'):
-            if any(refers(rule.get(field,'')) for field in ('in-interface','out-interface')):return False
-    return True
+            if any(refers(rule.get(field,'')) for field in ('in-interface','out-interface')):
+                add('IPv4-firewall-'+menu,{'reference':True})
+    for row in rows(reader,'/ipv6/route/','gateway,immediate-gw,dynamic,connect,dst-address'):
+        if not any(name in row.get(k,'') or oid==row.get(k) for k in ('gateway','immediate-gw')):continue
+        try:local=ipaddress.IPv6Network(row.get('dst-address',''),strict=False)==ipaddress.IPv6Network('fe80::/64')
+        except ValueError:local=False
+        generated=on(row.get('dynamic')) and local and on(row.get('connect'))
+        add('IPv6-route',{'dynamic':on(row.get('dynamic')),'link_local_64':local,'connected':on(row.get('connect'))},generated)
+    # Verify no explicitly configured IPv6 firewall dependencies either.
+    for menu in ('filter','mangle','nat','raw'):
+        for rule in rows(reader,'/ipv6/firewall/'+menu+'/','in-interface,out-interface'):
+            if any(refers(rule.get(field,'')) for field in ('in-interface','out-interface')):
+                add('IPv6-firewall-'+menu,{'reference':True})
+    emit('DEPENDENCIES',{'blocked':blockers,'automatic':automatic})
+    return not blockers
 def best_route(routes,ip):
     addr=ipaddress.IPv4Address(ip);hits=[]
     for r in routes:
@@ -301,6 +336,10 @@ def job(version,peer,binding,base_journal,reader,call):
             need(match(a,got),'OBJECT_READBACK')
             if a['path']==WG:need(on(got.get('disabled')),'WG_INITIAL_DISABLED_NOT_PROVEN')
             a['id']=got['.id'];journal.save(j)
+            if a['path']==WG:
+                j['recovery_first_add']=True;journal.save(j)
+                need(orphan_wg_proven(j,a,got,reader),'NEW_WG_DEPENDENCY_REVIEW')
+                j.pop('recovery_first_add',None);journal.save(j)
         # VRF membership must be first, main retains its original all rule.
         v=rows(reader,VRF,FIELDS[VRF])
         need(len(v)==2 and v[0].get('name')==tag+'v' and v[1].get('.id')==anchor and v[1].get('interfaces')=='all','VRF_ORDER')
