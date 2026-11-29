@@ -16,11 +16,12 @@ import r56_ui
 import r56_control
 import r73_ui
 import r79_ui
+import port_monitor_ui81
 import json
 
 OWNER='__R81_OWNER__'; PORT=18645; ITER=600_000; TTL=3600
 NAME=re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}\Z')
-PAGES={'/':'Dashboard','/vpn':'MikroTik VPN','/routers':'Add Router','/router-list':'Router List','/routing':'Application Routing','/intelligence':'IP Intelligence','/routing-history':'Routing History','/monitor':'Live Monitoring','/health':'Health','/admins':'Administrators','/settings':'Settings'}
+PAGES={'/':'Dashboard','/vpn':'MikroTik VPN','/routers':'Add Router','/router-list':'Router List','/routing':'Application Routing','/intelligence':'IP Intelligence','/routing-history':'Routing History','/port-monitoring':'Port Monitoring','/monitor':'Live Monitoring','/health':'Health','/admins':'Administrators','/settings':'Settings'}
 def esc(x): return html.escape(str(x),quote=True)
 def password_ok(p): return isinstance(p,str) and 6<=len(p)<=128 and len(p.encode())<=512 and not p.isspace()
 def digest(p,s): return hashlib.pbkdf2_hmac('sha256',p.encode(),s,ITER)
@@ -103,6 +104,7 @@ ICONS={
  '/routing':'<rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v4H6v4m6-4h6v4"/>',
  '/intelligence':'<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/>',
  '/routing-history':'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+ '/port-monitoring':'<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 8h10M7 12h4m3 0h3M7 16h10"/>',
  '/monitor':'<path d="M3 12h4l3-8 4 16 3-8h4"/>',
  '/health':'<path d="M12 21 4 13C-1 7 7 1 12 7c5-6 13 0 8 6z"/>',
  '/admins':'<circle cx="9" cy="7" r="3"/><path d="M3 20v-3a6 6 0 0 1 12 0v3m3-16a3 3 0 0 1 0 6m0 3a5 5 0 0 1 3 5v2"/>',
@@ -118,7 +120,7 @@ def layout(title,body,session=None,refresh=False):
     current={'Admins':'/admins','Routers':'/routers'}.get(title,next((p for p,l in PAGES.items() if l==title),''))
     label=PAGES.get(current,title)
     nav=''
-    for heading,paths in [('WORKSPACE',('/', '/vpn','/routers','/router-list')),('NETWORK',('/routing','/intelligence','/routing-history','/monitor','/health')),('SYSTEM',('/admins','/settings'))]:
+    for heading,paths in [('WORKSPACE',('/', '/vpn','/routers','/router-list')),('NETWORK',('/routing','/intelligence','/routing-history','/port-monitoring','/monitor','/health')),('SYSTEM',('/admins','/settings'))]:
         nav+='<div class="nav-label">'+heading+'</div>'
         for p in paths:
             active=' aria-current="page"' if p==current else ''
@@ -185,6 +187,11 @@ def handler(store,host,proxy_token,direct_host=None):
                 n=nonce();return self.send(200,login_page(n),cookie='__Host-genius-login='+n+'; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=300')
             s=self.session()
             if not s:return self.send(303,location='/login')
+            if self.path=='/api/ports':
+                return self.send(200,port_monitor_ui81.page(port_monitor_ui81.load()).encode())
+            if self.path=='/port-monitoring':
+                b=r73_ui.live_note()+'<div id="live-policy" data-endpoint="/api/ports">'+port_monitor_ui81.page(port_monitor_ui81.load())+'</div>'
+                return self.send(200,layout(PAGES[self.path],b,s))
             if self.path=='/api/live':
                 return self.send(200,json.dumps(r73_ui.load(),separators=(',',':')).encode(),content_type='application/json; charset=utf-8')
             if self.path=='/assets/r73.js':

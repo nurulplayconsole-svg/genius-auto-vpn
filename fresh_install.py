@@ -54,8 +54,9 @@ V7_ROUTE="genius-auto-vpn-r55.service"
 BACK="genius-auto-vpn-r5-backend.service"
 HTTPS="genius-auto-vpn-r5-https.service"
 TELEMETRY="genius-r73-telemetry.service"
+PORT_MONITOR="genius-r81-port-monitor.service"
 UNITS=(PERIMETER, WG, BROKER,GATE,RECOVERY,FEED_TIMER,MONITOR,V6,V6_SOCKET,
-       V6_REFRESH,V6_MONITOR,V6_ROUTE,V7_ROUTE,BACK,HTTPS,TELEMETRY)
+       V6_REFRESH,V6_MONITOR,V6_ROUTE,V7_ROUTE,BACK,HTTPS,TELEMETRY,PORT_MONITOR)
 STATE=Path("/var/lib/genius-l2tp-r70")
 POLICY=Path("/var/lib/genius-auto-vpn-r46/policy.json")
 REPORT=Path("/var/lib/genius-r79-sources/report/status.json")
@@ -431,7 +432,7 @@ def configure_tls(token,p):
 
 
 def verify_empty(p):
-    for unit in (PERIMETER,WG,BROKER,GATE,FEED_TIMER,MONITOR,V6,V6_SOCKET,V6_REFRESH,V6_MONITOR,V6_ROUTE,V7_ROUTE,BACK,HTTPS,TELEMETRY):
+    for unit in (PERIMETER,WG,BROKER,GATE,FEED_TIMER,MONITOR,V6,V6_SOCKET,V6_REFRESH,V6_MONITOR,V6_ROUTE,V7_ROUTE,BACK,HTTPS,TELEMETRY,PORT_MONITOR):
         require(active(unit),"UNIT_HEALTH_"+unit.upper().replace("-","_").replace(".","_"))
     require(cmd("wg","show","g-auto-v7","peers").strip()==b"","FRESH_PEERS_PRESENT")
     require(json.loads((STATE/"fleet.json").read_text())=={"schema":1,"rows":[]},"FRESH_V6_PRESENT")
@@ -552,7 +553,7 @@ def apply(p,stage,owner,password,restore_files=None):
         if restoring:
             # Intentionally no customer routing, no gate socket, no recovery
             # timer. Qualification and explicit cutover are separate phases.
-            for unit in (WG,BROKER,V6,V6_SOCKET,V6_REFRESH,V6_MONITOR,FEED_TIMER,MONITOR,TELEMETRY,BACK):
+            for unit in (WG,BROKER,V6,V6_SOCKET,V6_REFRESH,V6_MONITOR,FEED_TIMER,MONITOR,TELEMETRY,PORT_MONITOR,BACK):
                 start(unit)
             configure_tls(token,p)
             verify_restored_management(p,restore_files)
@@ -567,7 +568,7 @@ def apply(p,stage,owner,password,restore_files=None):
         start(FEED_TIMER);start(MONITOR)
         cmd("systemctl","start","genius-auto-vpn-r18-monitor.service")
         cmd("systemctl","start","genius-r71-route.service",timeout=240)
-        start(V6_ROUTE);start(V7_ROUTE);start(TELEMETRY);start(BACK)
+        start(V6_ROUTE);start(V7_ROUTE);start(TELEMETRY);start(PORT_MONITOR);start(BACK)
         configure_tls(token,p)
         verify_empty(p)
         new(FORWARD,"net.ipv4.ip_forward=1\n",0o644)

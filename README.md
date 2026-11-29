@@ -552,3 +552,22 @@ source fencing and actual target validation. The coexistence FastTrack
 safety restriction from R81.24 is unchanged. Do not use a candidate on
 the current running source. Offline target acceptance tests:
 `python3 -B r8125_target_acceptance.py`.
+
+### R81.25K — Port Monitoring
+
+A read-only, authenticated main-navigation page at /port-monitoring.
+It lists all 71 configured destination ports, TCP and UDP tracked connection
+counts for both v6 and v7, observed ready leases, and the existing port-policy
+forwarding counters and sampled aggregate upload/download rates. It uses
+bounded read-only nft and mark-filtered conntrack queries, at 10-second
+sampling intervals, in the routing project's own network namespace.
+No destination addresses or raw conntrack output are recorded. Expired
+connections and overlapping existing prefix-policy traffic are distinguished
+in the page's scope notes; no app identity or per-port lifetime volume claim.
+Unknown data is shown as unavailable, never as zero.
+
+The new sampler has its own service and uses the existing root-owned telemetry
+directory. Fresh and restored installations include the page and sampler
+automatically. The source update requires exact authenticated panel anchors,
+live kernel readback and a root-only code backup; it restarts only the panel
+backend, not any VPN or routing service. No firewall or MikroTik change.
