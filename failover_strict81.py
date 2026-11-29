@@ -28,7 +28,9 @@ def local_witness(version):
       '([/interface wireguard peers get $peer disabled] = true)) do={:set loc "D";} else={'
       ':local ka [/interface wireguard peers get $peer persistent-keepalive];'
       ':local age [/interface wireguard peers get $peer last-handshake];'
-      ':local kat [:totime $ka];:local at [:totime $age];'
+      ':local kat $ka;:local at $age;'
+      ':if ([:typeof $ka] = "str") do={:set kat [:totime $ka];};'
+      ':if ([:typeof $age] = "str") do={:set at [:totime $age];};'
       ':if ([:typeof $ka] = "num") do={:set kat [:totime ($ka . "s")];};'
       ':if ([:typeof $age] = "num") do={:set at [:totime ($age . "s")];};'
       ':if (([:typeof $kat] = "time") && ([:typeof $at] = "time")) do={'
@@ -90,5 +92,20 @@ def strengthen(plan,base_marks):
             f['comment']='0:0:X:0'
         if k=='SCHED':
             f['on-event']=strict_script(t,v,base_marks)
+    if v==7:
+        need(len(base_marks)==2,'STRICT_BASE_MARKS')
+        rows=[]
+        for k,f in out['resources']:
+            rows.append((k,f))
+            if k=='MANGLE' and '-wan-' in f.get('comment',''):
+                x=dict(f)
+                kind='prefix' if x['dst-address-list']==t+'-prefix' else 'port'
+                x.update(action='mark-connection',passthrough='true',comment=f['comment'].replace('-wan-','-shield-'))
+                x.pop('new-routing-mark')
+                x['connection-mark']='no-mark'
+                x['new-connection-mark']=base_marks[0 if kind=='prefix' else 1]
+                x['src-address-list']='!'+t+'-down'
+                rows.append((k,x))
+        out['resources']=rows
     out['local_witness']='L2TP_RUNNING' if v==6 else 'WG_KEEPALIVE_AND_HANDSHAKE_AGE'
     return out
