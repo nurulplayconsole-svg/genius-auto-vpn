@@ -25,6 +25,62 @@ FILTER=p.FILTER; NAT=p.NAT; RAW='/ip/firewall/raw/'
 TABLE=p.TABLE; WG=p.WG; ADDR=p.ADDR; ROUTE=p.ROUTE; PEERS=p.PEERS
 MENUS=(FILTER,NAT,MANGLE,RAW)
 need=p.need
+# RouterOS documents an unset keepalive for a Linux IPIP peer; zero is
+# not a valid configured interval/retry count.
+IPIP_KEEPALIVE_OFF=(None,'','0,0','0s,0','00:00:00,0')
+IPIP_KEEPALIVE_DEFAULT=('10s,10','00:00:10,10','10,10')
+def classify_ipip_trap(sentence):
+    message=next((w[len('=message='):] for w in sentence if w.startswith('=message=')),'').lower()
+    category=next((w[len('=category='):] for w in sentence if w.startswith('=category=')),None)
+    if category not in tuple(str(i) for i in range(8)):category=None
+    if 'permission' in message or 'not allowed' in message or 'device-mode' in message or 'access denied' in message:
+        reason='IPIP_PERMISSION_OR_DEVICE_MODE'
+    elif 'keepalive' in message:reason='IPIP_KEEPALIVE_REJECTED'
+    elif 'allow-fast-path' in message:reason='IPIP_FAST_PATH_FIELD_REJECTED'
+    elif any(k in message for k in ('local-address','remote-address','local address','remote address')):reason='IPIP_ADDRESS_FIELD_REJECTED'
+    elif 'unknown parameter' in message or 'unknown argument' in message or 'no such command' in message:reason='IPIP_API_FIELD_OR_COMMAND'
+    elif 'mtu' in message:reason='IPIP_MTU_REJECTED'
+    elif category=='1':reason='IPIP_ARGUMENT_REJECTED'
+    else:reason='IPIP_API_REJECTED'
+    return {'reason':reason,'category':category}
+
+def canary_exchange(s,words):
+    # Only diagnose the new, disabled IPIP add. Preserve the existing
+    # bounded API transport for every other request, including login.
+    if words[0]!=IPIP+'add':return p.exchange(s,words)
+    end=time.monotonic()+12
+    s.settimeout(12);s.sendall(b''.join(exact.encode(len(w.encode()))+w.encode() for w in words)+b'\0')
+    rows=[];total=0;traps=[]
+    for _ in range(8194):
+        sentence=[]
+        for _ in range(128):
+            a=exact.readn(s,1,end)[0]
+            n=a if a<128 else ((a&63)<<8)|exact.readn(s,1,end)[0] if a<192 else -1
+            need(0<=n<16384,'API_LENGTH')
+            if not n:break
+            total+=n;need(total<=8*1024*1024,'API_RESPONSE_LIMIT')
+            sentence.append(exact.readn(s,n,end).decode())
+        else:raise ValueError('API_SENTENCE_LIMIT')
+        need(sentence,'API_EMPTY')
+        kind=sentence[0]
+        if kind=='!trap':
+            traps.append(classify_ipip_trap(sentence));continue
+        if kind=='!empty':continue
+        need(kind in ('!re','!done'),'API_RESPONSE')
+        if kind=='!done' and traps:
+            emit('IPIP_API_TRAP',{'traps':traps,'raw_message_logged':False})
+            raise ValueError(traps[0]['reason'])
+        row={}
+        for w in sentence[1:]:
+            need(w.startswith('=') and '=' in w[1:],'API_FIELD')
+            k,v=w[1:].split('=',1);need(k not in row,'API_FIELD');row[k]=v
+        if kind=='!done':
+            if row:rows.append(row)
+            return rows
+        need(not traps and len(rows)<8192,'API_RESPONSE')
+        rows.append(row)
+    raise ValueError('API_ROWS')
+
 def emit(k,d):
     print('R81_DDOS_FORWARD_'+k+'='+json.dumps(d,sort_keys=True),flush=True)
 
@@ -37,7 +93,16 @@ def fieldrow(reader,path,a):
     k='name' if path==IPIP else 'comment'
     fields=','.join(dict.fromkeys([*f,'disabled','dynamic','invalid','running','packets',
         *(MATCHERS if path in MENUS else ())]))
-    return exact.one(p.rows(reader,path,fields,['?'+k+'='+f[k]]),k,f[k])
+    r=exact.one(p.rows(reader,path,fields,['?'+k+'='+f[k]]),k,f[k])
+    if path==IPIP and r is not None and any(k not in r for k in ('comment','disabled')):
+        generic=exact.one(p.rows(reader,'/interface/','name,comment,type,disabled',['?name='+f['name']]),'name',f['name'])
+        need(generic is not None and generic.get('.id')==r.get('.id') and generic.get('type')=='ipip','IPIP_INTERFACE_IDENTITY')
+        r=dict(r)
+        for k in ('comment','disabled'):
+            if k in generic:
+                need(k not in r or r[k]==generic[k],'IPIP_GENERIC_DRIFT')
+                r[k]=generic[k]
+    return r
 
 # Read all common selectors relevant to this narrow pilot, in addition to
 # every expected field. No hidden matching constraint is accepted.
@@ -55,8 +120,9 @@ def objmatch(a,r):
         elif k in ('src-address','dst-address'):
             try:ok=net(w)==net(v)
             except (ValueError,TypeError):ok=False
-        elif k in ('allow-fast-path','fib','passthrough'):ok=(p.on(w) if v=='yes' else p.off(w))
-        elif k=='keepalive':ok=w in ('0,0','0s,0','00:00:00,0')
+        elif k=='fib':ok=p.switch_set(r,'fib') if v=='yes' else p.off(w)
+        elif k in ('allow-fast-path','passthrough'):ok=(p.on(w) if v=='yes' else p.off(w))
+        elif k=='keepalive':ok=w in IPIP_KEEPALIVE_OFF
         elif k=='connection-state':ok=set((w or '').split(','))==set(v.split(','))
         elif k=='gateway':ok=w in (v,v.removesuffix('@main'))
         else:ok=p.field_matches(k,w,v,a)
@@ -69,12 +135,23 @@ def objmatch(a,r):
             if w not in defaults:return False
     return True
 
+def cleanup_match(a,r):
+    if objmatch(a,r):return True
+    # Some versions may ignore an unset add value and supply their default.
+    # Such an object may only be removed if it was attempted, is still
+    # disabled, and all remaining fields and exact identity match.
+    return bool(a['path']==IPIP and a.get('attempted') and r and
+        p.on(r.get('disabled')) and r.get('keepalive') in IPIP_KEEPALIVE_DEFAULT and
+        objmatch(a,dict(r,keepalive='')))
+
 def check(reader,a,enabled=True):
     r=fieldrow(reader,a['path'],a)
     if not objmatch(a,r):
         emit('OBJECT_REVIEW',{'label':a['label'],'present':bool(r),'missing_fields':[k for k in a['match'] if not r or k not in r]})
         raise ValueError('OBJECT_IDENTITY')
-    if enabled:need(not any(p.switch_set(r,k) for k in ('disabled','invalid')),'OBJECT_INACTIVE')
+    if enabled:
+        need(not any(p.switch_set(r,k) for k in ('disabled','invalid')),'OBJECT_INACTIVE')
+        if a['path']==IPIP:need(p.off(r.get('disabled')),'IPIP_ENABLED_UNPROVEN')
     return r
 
 def plan(tag,public,server,address,endpoint,port,listen,source,router,mgmt,target):
@@ -84,7 +161,7 @@ def plan(tag,public,server,address,endpoint,port,listen,source,router,mgmt,targe
         if path!=TABLE:f['comment']=tag+'-'+label
         items.append(dict(label=label,path=path,match=f,id=None,attempted=False))
     item('warp',WG,name=w,mtu='1280',vrf='main',**{'listen-port':str(listen),'public-key':public})
-    item('ipip',IPIP,name=i,mtu='1200',**{'local-address':PEER,'remote-address':LOCAL,'allow-fast-path':'no','keepalive':'0s,0'})
+    item('ipip',IPIP,name=i,mtu='1200',**{'local-address':PEER,'remote-address':LOCAL,'allow-fast-path':'no','keepalive':''})
     item('table',TABLE,name=t,fib='yes')
     item('peer',PEERS,interface=w,**{'public-key':server,'allowed-address':dst,'endpoint-address':endpoint,'endpoint-port':str(port),'persistent-keepalive':'25s'})
     # Reverse insertion order: each is inserted before the first static rule
@@ -134,6 +211,9 @@ def validate(j,binding):
     wanted=plan(tag,*args);items=j.get('items',[])
     need(len(items)==len(wanted),'JOURNAL_SHAPE')
     for a,b in zip(items,wanted):
+        # Recover old journals without broadening their exact identity.
+        if b['label']=='ipip' and a.get('match',{}).get('keepalive')=='0s,0':
+            b['match']['keepalive']='0s,0'
         need(all(a.get(k)==b[k] for k in ('label','path','match')) and type(a.get('attempted')) is bool and (a.get('id') is None or OID.fullmatch(a['id'])),'JOURNAL_ITEM')
     return items
 
@@ -228,21 +308,22 @@ def cleanup(j,journal,binding,reader,call):
         if not a['attempted']:continue
         r=fieldrow(reader,a['path'],a)
         if r is None:continue
-        need(objmatch(a,r),'CLEANUP_INTERFACE_IDENTITY')
+        need(cleanup_match(a,r),'CLEANUP_INTERFACE_IDENTITY')
         if not p.on(r.get('disabled')):
             call(p.cmd(a['path'],'set',{'.id':r['.id'],'disabled':'yes'}))
-        need(p.on(check(reader,a,False).get('disabled')),'CLEANUP_DISABLE')
+        row=fieldrow(reader,a['path'],a)
+        need(cleanup_match(a,row) and p.on(row.get('disabled')),'CLEANUP_DISABLE')
     # Verify all attempted resources before deleting. Do not delete any
     # named interface or table with unexpected foreign dependencies.
     for a in items:
         if a['attempted']:
             r=fieldrow(reader,a['path'],a)
-            need(r is None or objmatch(a,r),'CLEANUP_OWNERSHIP')
+            need(r is None or cleanup_match(a,r),'CLEANUP_OWNERSHIP')
     for a in reversed(items):
         if not a['attempted']:continue
         r=fieldrow(reader,a['path'],a)
         if r:
-            need(objmatch(a,r),'CLEANUP_DRIFT')
+            need(cleanup_match(a,r),'CLEANUP_DRIFT')
             if a['path'] in (WG,IPIP):
                 name=a['match']['name']
                 for path,fs in ((ADDR,'interface,actual-interface'),(PEERS,'interface'),('/interface/bridge/port/','interface'),('/interface/list/member/','interface,dynamic'),(FILTER,'in-interface,out-interface'),(NAT,'in-interface,out-interface'),(MANGLE,'in-interface,out-interface'),(RAW,'in-interface,out-interface')):
@@ -319,6 +400,7 @@ def job(version,peer,binding,base_journal,reader,call):
             if len(ret)==1:a['id']=ret[0];journal.save(j)
             r=check(reader,a,False);a['id']=r['.id'];journal.save(j)
             if a['path'] in (WG,IPIP):need(p.on(r.get('disabled')),'INTERFACE_NOT_DISABLED')
+            if a['path']==IPIP:emit('IPIP_DISABLED_READBACK',{'keepalive_unset':True,'disabled':True})
         step='VERIFY_FENCES'
         w=by['warp']['match']['name'];i=by['ipip']['match']['name'];t=by['table']['match']['name']
         ar=[r for r in p.rows(reader,ADDR,'address,interface,actual-interface') if r.get('interface')==w or r.get('actual-interface')==w]
@@ -434,7 +516,7 @@ def relay(ns,fd,tx,rx,source,target):
             if child.poll() is None:child.kill();child.wait()
 
 def worker():
-    exact.TARGETS[7]=('OPSS',PEER,'unused');exact.exchange=p.exchange;exact.retry_lock=p.pilot_lock
+    exact.TARGETS[7]=('OPSS',PEER,'unused');exact.exchange=canary_exchange;exact.retry_lock=p.pilot_lock
     need(exact.run_v7(job),'FORWARD_CANARY_REVIEW')
     print(MARKER,flush=True)
 
