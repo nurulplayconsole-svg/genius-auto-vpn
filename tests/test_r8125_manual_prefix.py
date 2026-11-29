@@ -54,6 +54,8 @@ class Manual(unittest.TestCase):
         self.assertEqual(deploy.patch_feed(old),s)
         p=P/'genius-auto-vpn-r5-admin/admin_panel.py';s=p.read_text()
         old=s.replace('import manual_prefix_ui81\n','')
+        a=old.index("            if self.path.startswith('/routing?manual_page='):");z=old.index("            policy_views=",a);old=old[:a]+old[z:]
+
         a=old.index("            if self.path=='/api/policy/routing':");z=old.index("            if self.path.startswith('/api/policy')",a);old=old[:a]+old[z:]
         a=old.index("            if self.path=='/manual-prefix':");z=old.index("            if self.path=='/api-source':",a);old=old[:a]+old[z:]
         old=old.replace("                if self.path=='/routing':b=manual_prefix_ui81.controls(s)+b.removesuffix('</div>')+manual_prefix_ui81.status()+'</div>'+r79_ui.controls(s)","                if self.path=='/routing':b+=r79_ui.controls(s)")
