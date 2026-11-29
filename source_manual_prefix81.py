@@ -44,6 +44,9 @@ def patch_panel(s):
     need('manual_prefix_ui81' not in s and '/manual-prefix' not in s,'PANEL_ALREADY_PATCHED')
     ref=(PAY/'opt/genius-auto-vpn-r5-admin/admin_panel.py').read_text()
     s=change(s,'import port_monitor_ui81\n','import port_monitor_ui81\nimport manual_prefix_ui81\n')
+    n="            if self.path.startswith('/routing?manual_page='):\n"
+    a="            policy_views={'/routing':r56_ui.source_page"
+    s=change(s,a,ref[ref.index(n):ref.index(a)]+a)
     a="            if self.path.startswith('/api/policy') and self.path[11:] in policy_views:\n"
     n="            if self.path=='/api/policy/routing':\n"
     s=change(s,a,ref[ref.index(n):ref.index(a)]+a)
