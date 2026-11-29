@@ -59,6 +59,36 @@ class TestCanary(unittest.TestCase):
         self.assertTrue(m.objmatch(a,r))
         r['remote-address']='10.253.246.2'
         self.assertFalse(m.objmatch(a,r))
+    def test_unset_keepalive_and_default_cleanup(self):
+        a=self.by['ipip'];a['attempted']=True
+        self.assertEqual(a['match']['keepalive'],'')
+        r=dict(a['match'],**{'.id':'*1','disabled':'true'})
+        del r['keepalive']
+        self.assertTrue(m.objmatch(a,r))
+        r['keepalive']='10s,10'
+        self.assertFalse(m.objmatch(a,r))
+        self.assertTrue(m.cleanup_match(a,r))
+        r['disabled']='false'
+        self.assertFalse(m.cleanup_match(a,r))
+        r['disabled']='true';r['remote-address']='10.253.246.2'
+        self.assertFalse(m.cleanup_match(a,r))
+    def test_legacy_keepalive_journal(self):
+        j=dict(schema=3,route_mode='FORWARDED_IPIP_V1',peer=m.PEER,binding='bound',tag=TAG,args=ARGS,items=copy.deepcopy(self.items),foreign_order={menu:[] for menu in m.MENUS})
+        j['items'][1]['match']['keepalive']='0s,0'
+        self.assertEqual(m.validate(j,'bound'),j['items'])
+        j['items'][1]['match']['keepalive']='10s,10'
+        with self.assertRaises(ValueError):m.validate(j,'bound')
+    def test_fib_flag_readback(self):
+        a=self.by['table'];r=dict(a['match'],**{'.id':'*1','fib':''})
+        self.assertTrue(m.objmatch(a,r))
+        del r['fib']
+        self.assertFalse(m.objmatch(a,r))
+    def test_ipip_trap_no_raw_text(self):
+        t=m.classify_ipip_trap(['!trap','=category=1','=message=invalid keepalive: hidden data'])
+        self.assertEqual(t,{'reason':'IPIP_KEEPALIVE_REJECTED','category':'1'})
+        self.assertEqual(m.classify_ipip_trap(['!trap','=message=not allowed by device-mode'])['reason'],'IPIP_PERMISSION_OR_DEVICE_MODE')
+        self.assertEqual(m.classify_ipip_trap(['!trap','=category=1','=message=invalid value'])['reason'],'IPIP_ARGUMENT_REJECTED')
+        self.assertEqual(m.classify_ipip_trap(['!trap','=category=secret','=message=unknown'])['category'],None)
     def test_dynamic_unknown(self):
         self.assertFalse(m.dynamic_safe([],{'action':'jump','jump-target':'hs','hotspot':'from-client'},'dstnat',self.by,False))
         self.assertTrue(m.dynamic_safe([],{'action':'jump','jump-target':'hs','hotspot':'from-client'},'dstnat',self.by,True))
