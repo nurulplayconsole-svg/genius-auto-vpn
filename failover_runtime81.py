@@ -243,7 +243,7 @@ class Runtime:
     @property
     def p(self):return state(self.j)
     def complete_v6_receiver(self,rows):
-        # RouterOS v6 may omit ICMP options from a reduced .proplist.
+        # RouterOS v6 can omit matcher fields from a reduced .proplist.
         # Full-row readback was used in the successful live V6 lease pilot.
         # Recover only the exact owned receiver, never relax its matcher.
         if not self.p or self.p.get('version')!=6:return rows
@@ -252,7 +252,7 @@ class Runtime:
         if not a:return rows
         hits=[r for r in rows if r.get('comment')==tag]
         need(len(hits)<=1,'FAILOVER_RECEIVER_DUPLICATE')
-        if not hits or comparable('icmp-options',hits[0].get('icmp-options'),a['fields'].get('icmp-options')):return rows
+        if not hits or all(comparable(k,hits[0].get(k),v) for k,v in a['fields'].items() if k!='disabled'):return rows
         r=hits[0]
         full=[x for x in self.call([PATHS['FILTER']+'print']) if x.get('comment')==tag]
         need(len(full)==1 and full[0].get('.id')==r.get('.id') and OID.fullmatch(r.get('.id','')),'FAILOVER_ICMP_IDENTITY')
@@ -260,7 +260,18 @@ class Runtime:
         need(all(comparable(k,f.get(k),v) for k,v in a['fields'].items() if k not in ('icmp-options','disabled')),'FAILOVER_ICMP_FULL_SHAPE')
         need(flag(f.get('disabled'))==flag(r.get('disabled')) and not flag(f.get('dynamic')),'FAILOVER_ICMP_FULL_STATE')
         need(comparable('icmp-options',f.get('icmp-options'),a['fields']['icmp-options']),'FAILOVER_ICMP_FULL_OPTIONS')
-        return [dict(x,**{'icmp-options':f['icmp-options']}) if x.get('.id')==r['.id'] else x for x in rows]
+        # A reduced row is not authoritative for omitted matcher fields.
+        # Every intended matcher must be present and exact in the complete
+        # readback; reject any contradictory reduced value, never invent one.
+        recovered={}
+        for k,v in a['fields'].items():
+            if k=='disabled':continue
+            if k in r and r[k] is not None:
+                need(comparable(k,r[k],v),'FAILOVER_RECEIVER_REDUCED_DRIFT')
+            else:
+                need(k in f and comparable(k,f[k],v),'FAILOVER_RECEIVER_FULL_FIELD')
+                recovered[k]=f[k]
+        return [dict(x,**recovered) if x.get('.id')==r['.id'] else x for x in rows]
     def read(self,k,t=None):
         rs=self.call(read_words(k,t))
         if k=='FILTER':return self.complete_v6_receiver(rs)
