@@ -16,19 +16,23 @@ class Recovery(unittest.TestCase):
         a['id']=None;a.pop('observed',None)
         p['pending']={'kind':'FILTER','op':'add','key':f.key('FILTER',a['fields']),'words':f.words('FILTER','add',a['fields'])}
         return j,m,a
-    def check(self,bad=False):
+    def check(self,bad=False,bad_content=False):
         j,m,a=self.fixture();original=m.call
         def call(words):
             rs=original(words)
             if words[0]==f.PATHS['FILTER']+'print':
                 for x in rs:
                     if x.get('comment')==a['fields']['comment']:
-                        if len(words)==1:x['icmp-options']='8:0-255' if bad else '8:0-0'
-                        else:x.pop('icmp-options',None)
+                        if len(words)==1:
+                            x['icmp-options']='8:0-255' if bad else '8:0-0'
+                            if bad_content:x['content']='FOREIGN'
+                        else:
+                            x.pop('icmp-options',None)
+                            x.pop('content',None)
             return rs
         prior=len(m.writes)
-        if bad:
-            with self.assertRaisesRegex(ValueError,'FAILOVER_ICMP_FULL_OPTIONS'):w.Withdraw(j,lambda:None,call,lambda:None).run()
+        if bad or bad_content:
+            with self.assertRaisesRegex(ValueError,'FAILOVER_ICMP_FULL_SHAPE' if bad_content else 'FAILOVER_ICMP_FULL_OPTIONS'):w.Withdraw(j,lambda:None,call,lambda:None).run()
             self.assertEqual(len(m.writes),prior)
         else:
             out=w.Withdraw(j,lambda:None,call,lambda:None).run()
@@ -36,6 +40,7 @@ class Recovery(unittest.TestCase):
             self.assertEqual(len(m.rows['FILTER']),1);self.assertEqual(len(m.rows['MANGLE']),1)
     def test_full_v6_recovers_exact_pending(self):self.check()
     def test_bad_icmp_never_removed(self):self.check(True)
+    def test_bad_content_never_removed(self):self.check(bad_content=True)
     def test_recreated_slow_connection_not_removed_twice(self):
         j=journal();p=j['failover81'];x=row();p['flush_pending']={'id':x['.id'],'digest':f.conn_digest(x)}
         writes=[]
