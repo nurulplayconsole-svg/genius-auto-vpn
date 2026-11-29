@@ -108,7 +108,7 @@ def comparable(k,a,b):
         try:return ipaddress.IPv4Network(a)==ipaddress.IPv4Network(b)
         except (ValueError,TypeError):return False
     if k=='protocol':return a==b or a=={'tcp':'6','udp':'17','icmp':'1'}.get(b)
-    if k=='icmp-options':return str(a).replace('-0','')==b
+    if k=='icmp-options':return a==b or (b=='8:0' and a=='8:0-0')
     if k=='interval':return a in ('3s','00:00:03','00:00:03.000') and b=='3s'
     if k=='policy':return {x for x in (a or '').split(',') if x and not x.startswith('!')}==set(b.split(','))
     if k=='start-time':return a in ('00:00:00','00:00:00.000') and b=='00:00:00'
@@ -140,6 +140,7 @@ def is_read(j,w):
     if not p:return False
     t=p['tag']
     if w==sched_script_words(t):return True
+    if p.get('version')==6 and w==[PATHS['FILTER']+'print'] and any(a['kind']=='FILTER' and a['fields'].get('comment')==t+'-rx' for a in p['items']):return True
     if p.get('version')==7 and (w in [conn_words('tcp'),conn_words('udp')] or (p.get('flush_pending') and w==conn_words(oid=p['flush_pending']['id']))):return True
     if w==read_words('SCHED',t) or w in [read_words('LIST',t+'-'+k) for k in ('src','prefix','port','down')]:return True
     # Exact item lookup uses only an already journaled object key.
@@ -241,8 +242,28 @@ class Runtime:
         self.verified={}
     @property
     def p(self):return state(self.j)
+    def complete_v6_receiver(self,rows):
+        # RouterOS v6 may omit ICMP options from a reduced .proplist.
+        # Full-row readback was used in the successful live V6 lease pilot.
+        # Recover only the exact owned receiver, never relax its matcher.
+        if not self.p or self.p.get('version')!=6:return rows
+        tag=self.p['tag']+'-rx'
+        a=next((a for a in self.p['items'] if a['kind']=='FILTER' and a['fields'].get('comment')==tag),None)
+        if not a:return rows
+        hits=[r for r in rows if r.get('comment')==tag]
+        need(len(hits)<=1,'FAILOVER_RECEIVER_DUPLICATE')
+        if not hits or comparable('icmp-options',hits[0].get('icmp-options'),a['fields'].get('icmp-options')):return rows
+        r=hits[0]
+        full=[x for x in self.call([PATHS['FILTER']+'print']) if x.get('comment')==tag]
+        need(len(full)==1 and full[0].get('.id')==r.get('.id') and OID.fullmatch(r.get('.id','')),'FAILOVER_ICMP_IDENTITY')
+        f=full[0]
+        need(all(comparable(k,f.get(k),v) for k,v in a['fields'].items() if k not in ('icmp-options','disabled')),'FAILOVER_ICMP_FULL_SHAPE')
+        need(flag(f.get('disabled'))==flag(r.get('disabled')) and not flag(f.get('dynamic')),'FAILOVER_ICMP_FULL_STATE')
+        need(comparable('icmp-options',f.get('icmp-options'),a['fields']['icmp-options']),'FAILOVER_ICMP_FULL_OPTIONS')
+        return [dict(x,**{'icmp-options':f['icmp-options']}) if x.get('.id')==r['.id'] else x for x in rows]
     def read(self,k,t=None):
         rs=self.call(read_words(k,t))
+        if k=='FILTER':return self.complete_v6_receiver(rs)
         if k!='SCHED':return rs
         rs=[r for r in rs if r.get('name')==t]
         if not rs:return rs
@@ -261,6 +282,7 @@ class Runtime:
         need(len(rows)<=1,'FAILOVER_DUPLICATE');return rows[0] if rows else None
     def lookup(self,a):
         k=a['kind'];rs=self.read(k,a['fields']['name']) if k=='SCHED' else self.call(item_words(a))
+        if k=='FILTER':rs=self.complete_v6_receiver(rs)
         return self.find(a,{k:rs})
     def checked(self,a,r=None,mutable=False,cleanup=False):
         # RouterOS may report newly enabled filter/mangle rows as invalid
@@ -281,9 +303,23 @@ class Runtime:
         if rows:
             r=rows[0]
             if conn_digest(r)==c['digest'] and fasttracked(r) and selected(p,r) and allow_remove:
-                self.guard();self.call([CONN+'remove','=.id='+c['id']])
-                left=[z for z in self.call(conn_words(oid=c['id'])) if z.get('.id')==c['id']]
-                need(not left or all(conn_digest(z)!=c['digest'] for z in left),'FT_CONN_REMOVE_READBACK')
+                self.guard()
+                try:self.call([CONN+'remove','=.id='+c['id']])
+                except ValueError as exc:
+                    # A connection may expire before the remove arrives.
+                    # Only a fully drained API trap can be followed by a
+                    # readback; transport failure remains pending.
+                    if str(exc)!='FAILOVER_QUERY_REJECTED':raise
+                for delay in (0,.15,.35,.7,1.4):
+                    if delay:time.sleep(delay)
+                    left=[z for z in self.call(conn_words(oid=c['id'])) if z.get('.id')==c['id']]
+                    need(len(left)<=1,'FT_CONN_DUPLICATE')
+                    if not left or conn_digest(left[0])!=c['digest']:break
+                    need('fasttrack' in left[0],'FT_FLAG_UNAVAILABLE')
+                    # The same tuple/ID can be recreated on the slow path.
+                    # That is safe, and must not be disconnected again.
+                    if not fasttracked(left[0]):break
+                else:raise ValueError('FT_CONN_REMOVE_READBACK')
         p['flush_pending']=None;self.save()
     def drain_fasttrack(self):
         if self.p.get('version')!=7:return 0
