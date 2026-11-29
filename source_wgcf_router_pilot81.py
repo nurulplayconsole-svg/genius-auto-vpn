@@ -18,6 +18,7 @@ NAME='OPSS'
 PEER='10.253.246.8'
 COMPARE=False
 POLICY_PREFLIGHT=False
+NONVRF_PILOT=False
 DEST='1.1.1.1'
 WG='/interface/wireguard/'
 PEERS=WG+'peers/'
@@ -782,8 +783,9 @@ def local_path_snapshot(reader):
     emit('LOCAL_PATH_READONLY',{'rp_filter':rp if rp in ('no','loose','strict') else 'UNAVAILABLE','chains':result,'global_counters_not_packet_attribution':True})
 
 def select_target(args):
-    global NAME,PEER,COMPARE,POLICY_PREFLIGHT
-    need(args in ([],['--compare-oasis'],['--worker'],['--worker','--compare-oasis'],['--opss-policy-preflight'],['--worker','--opss-policy-preflight']),'INVALID_ARGUMENTS')
+    global NAME,PEER,COMPARE,POLICY_PREFLIGHT,NONVRF_PILOT
+    need(args in ([],['--compare-oasis'],['--worker'],['--worker','--compare-oasis'],['--opss-policy-preflight'],['--worker','--opss-policy-preflight'],['--opss-nonvrf-pilot'],['--worker','--opss-nonvrf-pilot']),'INVALID_ARGUMENTS')
+    NONVRF_PILOT='--opss-nonvrf-pilot' in args
     POLICY_PREFLIGHT='--opss-policy-preflight' in args
     COMPARE='--compare-oasis' in args
     NAME,PEER=('OASIS','10.253.246.4') if COMPARE else ('OPSS','10.253.246.8')
@@ -879,6 +881,287 @@ def policy_preflight_job(version,peer,binding,base_journal,reader,call):
         if v:blockers[k]=int(v)
     emit('POLICY_PREFLIGHT',{'router':NAME,'wan_interface':wan,'nondefault_source_route_matches':route_hit,'source_address_network_matches':addr_hit,'routing_tables':len(tables),'user_lookup_before_main':order_ok,'active_output_rules_by_menu':chains,'other_chain_counts':post,'blockers':blockers,'customer_policy_edits':0,'router_configuration_writes':0,'profile_reused':True,'non_vrf_trial':'PENDING_DESIGN_AND_LIVE_PROBE','firmware_upgrade':False,'router_reboot':False})
     return not blockers
+
+# Non-VRF pilot: an independently journaled, router-local IPv4 proof.
+# The source-specific rule performs the INITIAL lookup, not a late output
+# mangle reroute. Filter output sees that first lookup's actual interface.
+TABLE='/routing/table/'
+RULE='/routing/rule/'
+FILTER='/ip/firewall/filter/'
+NAT='/ip/firewall/nat/'
+NV_PATHS=(WG,TABLE,PEERS,FILTER,FILTER,FILTER,NAT,ADDR,ROUTE,RULE)
+NV_FIELDS={
+ TABLE:'name,fib,dynamic,invalid,disabled',
+ RULE:'comment,src-address,dst-address,action,table,interface,routing-mark,disabled,dynamic,inactive,invalid',
+ FILTER:'comment,chain,action,src-address,dst-address,in-interface,out-interface,disabled,dynamic,invalid,packets',
+ NAT:'comment,chain,action,src-address,dst-address,out-interface,disabled,dynamic,invalid,packets',
+}
+def nv_plan(tag,public,server,address,endpoint,port,listen):
+    wire=tag+'w';table=tag+'t';src=str(ipaddress.IPv4Interface(address).ip);target=DEST+'/32'
+    specs=[
+      (WG,dict(name=wire,comment=tag+'-wg',mtu='1280',vrf='main',**{'listen-port':str(listen),'public-key':public})),
+      (TABLE,dict(name=table,fib='yes')),
+      (PEERS,dict(comment=tag+'-peer',interface=wire,**{'public-key':server,'allowed-address':target,'endpoint-address':endpoint,'endpoint-port':str(port),'persistent-keepalive':'25s'})),
+      (FILTER,{'comment':tag+'-output-fence','chain':'output','action':'drop','src-address':address,'dst-address':target,'out-interface':'!'+wire}),
+      (FILTER,{'comment':tag+'-forward-out','chain':'forward','action':'drop','out-interface':wire}),
+      (FILTER,{'comment':tag+'-forward-in','chain':'forward','action':'drop','in-interface':wire}),
+      (NAT,{'comment':tag+'-source-accept','chain':'srcnat','action':'accept','src-address':address,'dst-address':target,'out-interface':wire}),
+      (ADDR,{'comment':tag+'-address','address':address,'network':src,'interface':wire}),
+      (ROUTE,{'comment':tag+'-route','dst-address':target,'gateway':wire+'@main','routing-table':table}),
+      (RULE,{'comment':tag+'-lookup','src-address':address,'dst-address':target,'action':'lookup-only-in-table','table':table})]
+    return [dict(path=p,match=f,id=None,attempted=False) for p,f in specs]
+
+def nv_validate(j,binding):
+    need(j.get('schema')==2 and j.get('route_mode')=='NONVRF_POLICY' and j.get('peer')==PEER and j.get('binding')==binding,'NV_JOURNAL_BINDING')
+    tag=j.get('tag','');need(re.fullmatch('g81np[0-9a-f]{8}',tag),'NV_JOURNAL_TAG')
+    items=j.get('items',[]);need([a.get('path') for a in items]==list(NV_PATHS),'NV_JOURNAL_SHAPE')
+    w,p,a=items[0]['match'],items[2]['match'],items[7]['match']['address']
+    ip=ipaddress.IPv4Interface(a)
+    need(ip.network.prefixlen==32 and not ip.ip.is_global and str(ip.ip)!=DEST,'NV_JOURNAL_SOURCE')
+    for k in (w['public-key'],p['public-key']):
+        need(len(base64.b64decode(k,validate=True))==32,'NV_JOURNAL_KEY')
+    need(ipaddress.IPv4Address(p['endpoint-address']).is_global and 0<int(p['endpoint-port'])<65536 and 49152<=int(w['listen-port'])<65536,'NV_JOURNAL_ENDPOINT')
+    expect=nv_plan(tag,w['public-key'],p['public-key'],a,p['endpoint-address'],int(p['endpoint-port']),int(w['listen-port']))
+    for item,e in zip(items,expect):
+        need(item.get('match')==e['match'] and type(item.get('attempted')) is bool and (item.get('id') is None or OID.fullmatch(item['id'])),'NV_JOURNAL_OBJECT')
+    return items
+
+def nv_object(reader,a):
+    p=a['path'];f=a['match']
+    if p not in NV_FIELDS:return query_object(reader,a)
+    k='name' if p==TABLE else 'comment'
+    return exact.one(rows(reader,p,NV_FIELDS[p],['?'+k+'='+f[k]]),k,f[k])
+
+def nv_match(a,r):
+    if not r or not OID.fullmatch(r.get('.id','')) or (a.get('id') and a['id']!=r['.id']) or on(r.get('dynamic')):return False
+    for k,v in a['match'].items():
+        w=r.get(k)
+        if k=='fib':ok=switch_set(r,'fib')
+        elif k=='gateway' and a['path']==ROUTE:ok=w in (v,v.removesuffix('@main'))
+        elif k in ('src-address','dst-address'):
+            try:ok=ipaddress.IPv4Network(w,strict=False)==ipaddress.IPv4Network(v,strict=False)
+            except (ValueError,TypeError):ok=False
+        else:ok=field_matches(k,w,v,a)
+        if not ok:return False
+    # Scope readback must not have a hidden additional selector.
+    if a['path']==RULE and any(r.get(k) not in (None,'','0','none') for k in ('interface','routing-mark')):return False
+    if a['path']==FILTER and any(r.get(k) not in ((None,'','0','none','0.0.0.0/0') if k in ('src-address','dst-address') else (None,'','0','none')) for k in ('src-address','dst-address','in-interface','out-interface') if k not in a['match']):return False
+    return True
+
+def nv_check(reader,a,active=True):
+    r=nv_object(reader,a)
+    if not nv_match(a,r):
+        emit('NONVRF_OBJECT_REVIEW',{'kind':a['path'],'present':r is not None,'fields_expected':list(a['match']), 'fields_missing':[k for k in a['match'] if not r or k not in r]})
+        raise ValueError('NV_OBJECT_IDENTITY')
+    if active:
+        need(not any(switch_set(r,k) for k in ('invalid','inactive','disabled')),'NV_OBJECT_INACTIVE')
+    return r
+
+def nv_chain_first(reader,a):
+    rs=rows(reader,a['path'],NV_FIELDS[a['path']])
+    # Dynamic passthrough counter dummy is not an accepting or mutating rule.
+    first=next((r for r in rs if not on(r.get('dynamic'))),None)
+    return first['.id'] if first else None
+
+def nv_guard_order(reader,items):
+    def safe_prefix(path,chain,owned):
+        rs=rows(reader,path,NV_FIELDS[path])
+        relevant=[r for r in rs if r.get('chain')==chain and not on(r.get('disabled'))]
+        real=[r for r in relevant if not (on(r.get('dynamic')) and r.get('action')=='passthrough')]
+        need(len(real)>=len(owned),'NV_FENCE_MISSING')
+        need({r.get('.id') for r in real[:len(owned)]}=={a['id'] for a in owned},'NV_FENCE_ORDER')
+        for a in owned:nv_check(reader,a)
+    safe_prefix(FILTER,'output',[items[3]])
+    safe_prefix(FILTER,'forward',items[4:6])
+    safe_prefix(NAT,'srcnat',[items[6]])
+    for menu in ('mangle','raw','nat'):
+        rs=rows(reader,'/ip/firewall/'+menu+'/','chain,action,disabled')
+        need(not any(r.get('chain')=='output' and not on(r.get('disabled')) for r in rs),'NV_OUTPUT_POLICY_DRIFT')
+
+def nv_main_paths(reader,endpoint):
+    routes=rows(reader,ROUTE,'dst-address,routing-table,active,disabled,immediate-gw,gateway')
+    return [best_route(routes,ip) for ip in (DEST,endpoint)]
+
+def nv_route_guard(reader,items,anchor,endpoint,port,main_paths):
+    for a in items:nv_check(reader,a)
+    wire=items[0]['match']['name'];table=items[1]['match']['name'];source=items[7]['match']['address'];target=DEST+'/32'
+    vrfs=rows(reader,VRF,FIELDS[VRF])
+    need(len(vrfs)==1 and vrfs[0].get('.id')==anchor and vrfs[0].get('name')=='main' and vrfs[0].get('interfaces')=='all','NV_VRF_DRIFT')
+    iface=exact_projection(reader,'/interface/','name,type,disabled,running','name',wire)
+    need(iface and iface['.id']==items[0]['id'] and iface.get('type')=='wg' and off(iface.get('disabled')) and on(iface.get('running')),'NV_INTERFACE')
+    addr=nv_check(reader,items[7])
+    need(addr.get('vrf')=='main' and addr.get('actual-interface')==wire,'NV_ADDRESS_MAIN')
+    addrs=rows(reader,ADDR,'address,network,interface,actual-interface,disabled')
+    others=[r for r in addrs if r.get('.id')!=items[7]['id']]
+    need(nondefault_covering(others,ipaddress.IPv4Interface(source).ip,'address')==(0,0),'NV_ADDRESS_DRIFT')
+    rules=rows(reader,RULE,NV_FIELDS[RULE])
+    active=[r for r in rules if not on(r.get('disabled')) and not on(r.get('dynamic'))]
+    need(len(active)==1 and active[0].get('.id')==items[9]['id'] and nv_match(items[9],active[0]),'NV_RULE_DRIFT')
+    settings=reader('/routing/settings/','policy-rules',[])
+    policy=re.split(r'[,\s]+',settings[0].get('policy-rules','').strip()) if len(settings)==1 else []
+    need(policy in (['mangle','vrf-lookup','vrf-unreach','local','user','main'],['vrf-lookup','vrf-unreach','local','user','mangle','main']),'NV_RULE_ORDER')
+    for path in (ROUTE,'/routing/route/'):
+        rs=[r for r in rows(reader,path,ROUTE_DIAG,['?routing-table='+table]) if r.get('routing-table')==table]
+        need(len(rs)==1,'NV_TABLE_NOT_EXCLUSIVE')
+        r=rs[0];need(r.get('dst-address')==target and r.get('gateway') in (wire,wire+'@main') and r.get('immediate-gw') in (wire,wire+'@main',DEST+'%'+wire) and (switch_set(r,'active') or r.get('contribution')=='active') and not any(switch_set(r,k) for k in ('disabled','inactive','invalid','unreachable','blackhole','filtered','ecmp')),'NV_ROUTE_NOT_ACTIVE')
+    nv_guard_order(reader,items)
+    p=nv_check(reader,items[2])
+    need(fresh_peer(p,endpoint,port),'NV_HANDSHAKE')
+    # Only the private /32 connected route may appear in main; the test
+    # destination must not gain a route through the test WG in main.
+    main=rows(reader,ROUTE,'dst-address,routing-table,active,disabled,immediate-gw,gateway')
+    need(not any(r.get('routing-table')=='main' and r.get('dst-address')!=source and any(wire in r.get(k,'') for k in ('gateway','immediate-gw')) for r in main),'NV_MAIN_ROUTE_DRIFT')
+    need(nv_main_paths(reader,endpoint)==main_paths,'NV_MAIN_PATH_CHANGED')
+    need(nondefault_covering([r for r in main if not (r.get('routing-table')=='main' and r.get('dst-address')==source and (r.get('gateway') in (wire,wire+'@main') or r.get('immediate-gw')==wire)) and r.get('routing-table')=='main'],ipaddress.IPv4Interface(source).ip,'dst-address')==(0,0),'NV_SOURCE_ROUTE_DRIFT')
+    return p
+
+def nv_cleanup(j,journal,binding,reader,call):
+    items=nv_validate(j,binding);removed=0
+    # Keep the output and forward fences until the rule, route and source
+    # address are gone. Never touch global routing settings or foreign rows.
+    if j.get('probe_inflight'):
+        # A disconnected API call may still be executing. Keep the guards
+        # in place while the bounded probe winds down before withdrawal.
+        time.sleep(40)
+        j['probe_inflight']=False;journal.save(j)
+    for i in (9,8,7,6,5,4,3,2,1,0):
+        a=items[i]
+        if not a['attempted']:continue
+        r=nv_object(reader,a)
+        if r is not None:
+            need(nv_match(a,r),'NV_CLEANUP_OWNERSHIP')
+            if a['path']==WG:
+                wire=a['match']['name']
+                # Refuse deleting interface on unfamiliar foreign dependency.
+                need(not any(x.get('interface')==wire for x in rows(reader,PEERS,'interface')),'NV_CLEANUP_PEER_REFERENCE')
+                need(not any(x.get('interface')==wire or x.get('actual-interface')==wire for x in rows(reader,ADDR,'interface,actual-interface')),'NV_CLEANUP_ADDRESS_REFERENCE')
+                need(not any(x.get('interface')==wire for x in rows(reader,'/interface/bridge/port/','interface')),'NV_CLEANUP_BRIDGE_REFERENCE')
+                # Reuse the existing dependency checker on a synthetic
+                # first-add journal view after all other owned rows are gone.
+                # Identity has already been verified. The helper's disabled
+                # prerequisite is for first-add recovery only; here check
+                # the dependency inventory without changing WG state.
+                pseudo={'items':[{'attempted':True}]+[{'attempted':False}]*4}
+                need(orphan_wg_proven(pseudo,a,dict(r,disabled='true'),reader),'NV_CLEANUP_DEPENDENCIES')
+                for menu in ('filter','mangle','nat','raw'):
+                    need(not any(x.get('in-interface','').lstrip('!')==wire or x.get('out-interface','').lstrip('!')==wire for x in rows(reader,'/ip/firewall/'+menu+'/','in-interface,out-interface')),'NV_CLEANUP_FOREIGN_RULE')
+            if a['path']==TABLE:
+                name=a['match']['name']
+                need(not any(x.get('routing-table')==name for x in rows(reader,ROUTE,'routing-table',['?routing-table='+name])),'NV_CLEANUP_TABLE_REFERENCE')
+                need(not any(x.get('table')==name or x.get('routing-mark')==name for x in rows(reader,RULE,'table,routing-mark')),'NV_CLEANUP_RULE_REFERENCE')
+                for menu in ('/ip/firewall/mangle/','/ipv6/firewall/mangle/'):
+                    need(not any(x.get('new-routing-mark')==name or x.get('routing-mark')==name for x in rows(reader,menu,'new-routing-mark,routing-mark')),'NV_CLEANUP_MANGLE_REFERENCE')
+                need(not any(x.get('routing-table')==name for x in rows(reader,'/ipv6/route/','routing-table')),'NV_CLEANUP_IPV6_TABLE_REFERENCE')
+            call(cmd(a['path'],'remove',{'.id':r['.id']}))
+            need(nv_object(reader,a) is None,'NV_CLEANUP_READBACK')
+            removed+=1
+        a['attempted']=False;journal.save(j)
+    need(not any(nv_object(reader,a) for a in items),'NV_CLEANUP_REMAINING')
+    wire=items[0]['match']['name'];table=items[1]['match']['name']
+    for path in (ROUTE,'/routing/route/'):
+        need(not any(r.get('routing-table')==table or any(wire in r.get(k,'') for k in ('gateway','immediate-gw')) for r in rows(reader,path,'routing-table,gateway,immediate-gw')),'NV_CLEANUP_ROUTE_REMAINING')
+    journal.path.unlink()
+    emit('NONVRF_CLEANUP',{'router':NAME,'removed':removed,'remaining':0,'customer_rule_edits':0})
+
+def nv_fetch(call,source,guard,measure):
+    guard()
+    args=['/tool/fetch','=url=https://'+DEST+'/cdn-cgi/trace','=src-address='+source,'=check-certificate=yes-without-crl','=output=user','=http-max-redirect-count=0','=idle-timeout=10s','=as-value=']
+    emit('NONVRF_FETCH_ATTEMPT',{'explicit_source':True,'tls_check':True,'redirects':0,'vrf_bound':False,'source_lookup_only':True})
+    before=measure()
+    result=call(args)
+    packet_delta('FETCH_PACKET_DELTA','NONVRF_EXPLICIT_SOURCE',before,measure(),'RESPONSE')
+    need(any(r.get('status')=='finished' for r in result),'FETCH_NOT_FINISHED')
+    need(all(r.get('code') in (None,'','200') for r in result),'NV_HTTP_STATUS')
+    data=[r['data'] for r in result if 'data' in r]
+    need(len(data)==1 and len(data[0])<=4096,'FETCH_RESPONSE_REVIEW')
+    trace=dict(l.split('=',1) for l in data[0].splitlines() if '=' in l)
+    need(trace.get('warp') in ('on','plus') and ipaddress.IPv4Address(trace.get('ip','')).is_global,'CLOUDFLARE_TRACE_NOT_WARP')
+    emit('NONVRF_FETCH_RESPONSE',{'finished':True,'warp':True,'tls_validated':True,'http_codes':[r['code'] for r in result if re.fullmatch('[1-5][0-9]{2}',r.get('code',''))]})
+
+def nonvrf_job(version,peer,binding,base_journal,reader,call):
+    need(version==7 and NAME=='OPSS' and peer==PEER,'PEER_SCOPE')
+    journal=Journal(base_journal.path.with_name('r81-warp-router-pilot.json'))
+    previous=journal.load()
+    if previous:
+        need(previous.get('schema')==2,'PREVIOUS_VRF_JOURNAL_REVIEW')
+        nv_cleanup(previous,journal,binding,reader,call)
+        emit('NONVRF_RECOVERY_ONLY',True);return False
+    need(policy_preflight_job(version,peer,binding,base_journal,reader,call),'NV_PREFLIGHT_REVIEW')
+    cfg=configparser.ConfigParser(interpolation=None,strict=True)
+    cfg.read(Path(os.environ['CREDENTIALS_DIRECTORY'])/'warp-profile')
+    i,p=cfg['Interface'],cfg['Peer']
+    private=i['PrivateKey'];address=str(ipaddress.IPv4Interface(i['Address'].split(',')[0].strip()))
+    endpoint=(HERE/'warp-endpoint').read_text().strip();port=int(p['Endpoint'].rsplit(':',1)[1])
+    anchor,wan=topology(reader,endpoint)
+    main_paths=nv_main_paths(reader,endpoint)
+    used={r.get('listen-port') for r in rows(reader,WG,'listen-port')}
+    listen=next(n for n in range(49152+secrets.randbelow(12000),65536) if str(n) not in used)
+    tag='g81np'+secrets.token_hex(4);items=nv_plan(tag,pub(private),p['PublicKey'],address,endpoint,port,listen)
+    need(not any(nv_object(reader,a) for a in items),'NV_COLLISION')
+    j={'schema':2,'route_mode':'NONVRF_POLICY','binding':binding,'peer':peer,'tag':tag,'items':items}
+    nv_validate(j,binding);journal.save(j)
+    emit('NONVRF_STAGE',{'router':NAME,'wan_interface':wan,'source_bound':True,'customer_forwarding':False,'upgrade_or_reboot':False,'planned_objects':len(items)})
+    interrupted=False;stage='ADD';result=False
+    try:
+        for k,a in enumerate(items):
+            stage='ADD_'+str(k)+'_'+a['path'].strip('/').replace('/','_').upper()
+            f=dict(a['match'])
+            if a['path']==WG:
+                del f['public-key'];f.update({'private-key':private,'disabled':'yes'})
+            if a['path'] in (FILTER,NAT):
+                before=nv_chain_first(reader,a)
+                if before:f['place-before']=before
+            a['attempted']=True;journal.save(j)
+            reply=call(cmd(a['path'],'add',f))
+            ret=[r.get('ret') for r in reply if OID.fullmatch(r.get('ret',''))]
+            if len(ret)==1:a['id']=ret[0];journal.save(j)
+            r=nv_check(reader,a,active=False);a['id']=r['.id'];journal.save(j)
+            if a['path']==WG:need(on(r.get('disabled')),'NV_WG_DISABLED')
+            # The three filter rules and source NAT accept are installed before address addition.
+            if k==6:nv_guard_order(reader,items)
+            if k==8:
+                # Enable the WG only after the fences, narrow addr and route
+                # exist; the routing rule is not installed until next step.
+                call(cmd(WG,'set',{'.id':items[0]['id'],'disabled':'no'}))
+                need(off(nv_check(reader,items[0]).get('disabled')),'NV_WG_ENABLE')
+        stage='HANDSHAKE'
+        for _ in range(16):
+            q=nv_check(reader,items[2],active=False)
+            if fresh_peer(q,endpoint,port):break
+            time.sleep(2)
+        else:raise ValueError('NV_HANDSHAKE_TIMEOUT')
+        stage='GUARD'
+        def guard():
+            return nv_route_guard(reader,items,anchor,endpoint,port,main_paths)
+        q=guard()
+        emit('NONVRF_ROUTE_PROOF',{'router':NAME,'fib_active':True,'lookup_only':True,'output_fence':True,'forward_fences':True,'main_destination_unchanged':True,'handshake':True})
+        def measure():
+            q=nv_check(reader,items[2]);need(fresh_peer(q,endpoint,port),'NV_MEASURE_HANDSHAKE')
+            return (counter(q,'rx'),counter(q,'tx'))
+        stage='ICMP';source=str(ipaddress.IPv4Interface(address).ip)
+        guard();before=measure()
+        j['probe_inflight']=True;journal.save(j)
+        ping=call(['/ping','=address='+DEST,'=src-address='+source,'=count=2','=interval=1s'])
+        j['probe_inflight']=False;journal.save(j)
+        after=measure();packet_delta('PING_PACKET_DELTA','NONVRF_EXPLICIT_SOURCE',before,after,'RESPONSE')
+        replies={r.get('seq') for r in ping if r.get('host')==DEST and not r.get('status') and r.get('time') and r.get('seq') in ('0','1')}
+        emit('NONVRF_PING_RESULT',{'sent':2,'replies':len(replies),'rx_delta':after[0]-before[0],'tx_delta':after[1]-before[1]})
+        need(len(replies)==2 and after[0]>before[0] and after[1]>before[1],'NV_ICMP_UNPROVEN')
+        stage='TLS';before=measure()
+        j['probe_inflight']=True;journal.save(j)
+        nv_fetch(call,source,guard,measure)
+        j['probe_inflight']=False;journal.save(j)
+        after=measure();guard()
+        need(after[0]>before[0] and after[1]>before[1],'NV_TLS_DATA_DELTA')
+        emit('NONVRF_PROOF',{'router':NAME,'cloudflare_warp_trace':True,'tls_validated':True,'icmp_replies':2,'wireguard_data_delta':True,'customer_forwarding':False,'ipv6_router_client':'NOT_TESTED','udp_stun_router_client':'NOT_TESTED','upgrade_or_reboot':False})
+        result=True
+    except (TimeoutError,ConnectionError,OSError):
+        interrupted=True;emit('NONVRF_STAGE_REVIEW',{'stage':stage,'reason':'API_CONNECTION_INTERRUPTED'});raise
+    except Exception as e:
+        emit('NONVRF_STAGE_REVIEW',{'stage':stage,'reason':code(e)})
+    finally:
+        if not interrupted:nv_cleanup(j,journal,binding,reader,call)
+    return result
 
 def job(version,peer,binding,base_journal,reader,call):
     need(version==7 and peer==PEER,'PEER_SCOPE')
@@ -1013,14 +1296,19 @@ def job(version,peer,binding,base_journal,reader,call):
     finally:
         if not connection_interrupted:cleanup(j,journal,binding,reader,call)
     return result
+def result_marker():
+    if NONVRF_PILOT:return 'RESULT=R81_OPSS_NONVRF_IPV4_TLS_PILOT_PASS'
+    if POLICY_PREFLIGHT:return 'RESULT=R81_OPSS_NONVRF_READONLY_PREFLIGHT_PASS'
+    return 'RESULT=R81_WGCF_DIRECT_ROUTER_IPV4_TLS_PILOT_PASS'
+
 def main():
     if select_target(sys.argv[1:]):
         exact.TARGETS[7]=(NAME,PEER,'unused')
         exact.exchange=exchange
         exact.retry_lock=pilot_lock
-        result=exact.run_v7(policy_preflight_job if POLICY_PREFLIGHT else job)
+        result=exact.run_v7(nonvrf_job if NONVRF_PILOT else policy_preflight_job if POLICY_PREFLIGHT else job)
         need(result,'POLICY_PREFLIGHT_REVIEW' if POLICY_PREFLIGHT else 'PILOT_REVIEW')
-        print('RESULT=R81_OPSS_NONVRF_READONLY_PREFLIGHT_PASS' if POLICY_PREFLIGHT else 'RESULT=R81_WGCF_DIRECT_ROUTER_IPV4_TLS_PILOT_PASS',flush=True);return
+        print(result_marker(),flush=True);return
     need(os.geteuid()==0,'ROOT_REQUIRED')
     with profile_lock():
         check_profile_journals()
@@ -1049,10 +1337,11 @@ def launch():
           '--property=RuntimeMaxSec=1200s','/usr/bin/python3','-B',str(stage/Path(__file__).name),'--worker']
         if COMPARE:args.append('--compare-oasis')
         if POLICY_PREFLIGHT:args.append('--opss-policy-preflight')
+        if NONVRF_PILOT:args.append('--opss-nonvrf-pilot')
         # Stream sanitized status as the lock wait proceeds instead of
         # hiding progress for several minutes. Systemd enforces runtime.
         passed=False
-        expected='RESULT=R81_OPSS_NONVRF_READONLY_PREFLIGHT_PASS' if POLICY_PREFLIGHT else 'RESULT=R81_WGCF_DIRECT_ROUTER_IPV4_TLS_PILOT_PASS'
+        expected=result_marker()
         with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1) as p:
             for l in p.stdout:
                 l=l.rstrip('\r\n')
