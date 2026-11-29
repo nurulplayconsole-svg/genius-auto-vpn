@@ -5,7 +5,7 @@ Reuse the single owner-approved test profile. Never edit existing resources,
 firewall, LAN policy or global routing tables. Journal every add before issuing
 it and withdraw exact owned objects, including after a lost API response.
 """
-import base64, configparser, ipaddress, json, os, re, secrets, shutil, subprocess, sys, tempfile, time
+import base64, configparser, contextlib, ipaddress, json, os, re, secrets, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 import source_failover_cleanup_exact81 as exact
 from source_manual_audit81 import code
@@ -36,6 +36,32 @@ def emit(k,d):
     print('R81_WARP_ROUTER_'+k+'='+json.dumps(d,sort_keys=True),flush=True)
 def on(v):return v in ('true','yes')
 def off(v):return v in ('false','no')
+# The normal routing controller owns the same monitor/per-peer locks.
+# Some normal fleet cycles permit a single peer up to 450 seconds.
+# Never bypass/kill a lock holder or unlink an existing lock file.
+WORKER_STARTED=time.monotonic()
+@contextlib.contextmanager
+def pilot_lock(factory,seconds=60):
+    per_router=getattr(factory,'__self__',None) is not None
+    label='OPSS_ROUTER' if per_router else 'MONITOR'
+    now=time.monotonic();began=now
+    end=min(now+(600 if per_router else 150),WORKER_STARTED+720)
+    next_report=now
+    while True:
+        lock=factory()
+        try:lock.__enter__();break
+        except BlockingIOError:
+            now=time.monotonic()
+            if now>=end:
+                emit('LOCK_TIMEOUT',{'lock':label,'waited_seconds':round(now-began,1),'writes_without_lock':0})
+                raise ValueError('CONTROLLER_BUSY') from None
+            if now>=next_report:
+                emit('LOCK_WAIT',{'lock':label,'remaining_seconds':max(0,int(end-now))})
+                next_report=now+15
+            time.sleep(min(.5,max(0,end-now)))
+    emit('LOCK_ACQUIRED',{'lock':label})
+    try:yield
+    finally:lock.__exit__(None,None,None)
 def cmd(path,op,fields):
     return [path+op,*['='+k+'='+v for k,v in fields.items()]]
 def exchange(s,words):
@@ -374,6 +400,7 @@ def main():
     if sys.argv[1:]==['--worker']:
         exact.TARGETS[7]=(NAME,PEER,'unused')
         exact.exchange=exchange
+        exact.retry_lock=pilot_lock
         result=exact.run_v7(job)
         need(result,'PILOT_REVIEW')
         print('RESULT=R81_WGCF_DIRECT_ROUTER_IPV4_TLS_PILOT_PASS',flush=True);return
@@ -397,11 +424,18 @@ def main():
           '--property=ReadWritePaths=/var/lib/genius-auto-vpn-r18',
           '--property=LoadCredential=monitor-key:/etc/genius-auto-vpn-r18/monitor.key',
           '--property=LoadCredential=warp-profile:'+str(PROFILE),
-          '--property=RuntimeMaxSec=420s','/usr/bin/python3','-B',str(stage/Path(__file__).name),'--worker']
-        p=subprocess.run(args,capture_output=True,text=True,timeout=440)
-        for l in p.stdout.splitlines():
-            if l.startswith(('R81_WARP_ROUTER_','R81_EXACT_CLEANUP_API_CONNECTED=','RESULT=')):print(l,flush=True)
-        need(p.returncode==0 and 'RESULT=R81_WGCF_DIRECT_ROUTER_IPV4_TLS_PILOT_PASS' in p.stdout,'DIRECT_PILOT_REVIEW')
+          '--property=RuntimeMaxSec=1200s','/usr/bin/python3','-B',str(stage/Path(__file__).name),'--worker']
+        # Stream sanitized status as the lock wait proceeds instead of
+        # hiding progress for several minutes. Systemd enforces runtime.
+        passed=False
+        with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1) as p:
+            for l in p.stdout:
+                l=l.rstrip('\r\n')
+                if l.startswith(('R81_WARP_ROUTER_','R81_EXACT_CLEANUP_API_CONNECTED=','RESULT=')):
+                    print(l,flush=True)
+                if l=='RESULT=R81_WGCF_DIRECT_ROUTER_IPV4_TLS_PILOT_PASS':passed=True
+            need(p.wait(timeout=15)==0 and passed,'DIRECT_PILOT_REVIEW')
+
 if __name__=='__main__':
     os.umask(0o077)
     try:main()
