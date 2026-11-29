@@ -8,20 +8,25 @@ import copy,hashlib,ipaddress,json,re,time,stat
 from pathlib import Path
 from failover_lease_guard81 import PATHS,tag_for,need,static_entry,rule_plan
 from failover_strict81 import strengthen
-from failover_production_plan81 import owned_journal,canonical,MATCH
+from failover_production_plan81 import owned_journal,canonical,MATCH,port_set
 from r8125_disabled_stage import equal,OID
 
 MARKER=Path('/opt/genius-fast77/failover-enabled')
+CANARY=Path('/opt/genius-fast77/failover-canary81.json')
+CONN='/ip/firewall/connection/'
+CONN_FIELDS='=.proplist=.id,protocol,src-address,dst-address,src-port,dst-port,connection-mark,fasttrack,hw-offload'
+NO_L3HW={'CCR2004-16G-2S+':{'Marvell-88E6191X'},'RB4011iGS+':{'Realtek-RTL8367'},'RB5009UG+S+':{'Marvell-88E6393X'}}
 FIELDS={
- 'FILTER':'.id,chain,action,comment,disabled,dynamic,invalid,in-interface,in-interface-list,out-interface,out-interface-list,src-address,dst-address,src-address-list,dst-address-list,dst-address-type,protocol,dst-port,src-port,connection-mark,icmp-options,content,connection-state,connection-nat-state,packet-mark,routing-mark,ipsec-policy,packets',
+ 'FILTER':'.id,chain,action,comment,disabled,dynamic,invalid,in-interface,in-interface-list,out-interface,out-interface-list,src-address,dst-address,src-address-list,dst-address-list,dst-address-type,protocol,dst-port,src-port,connection-mark,hw-offload,icmp-options,content,connection-state,connection-nat-state,packet-mark,routing-mark,ipsec-policy,packets',
  'MANGLE':'.id,chain,action,comment,disabled,dynamic,invalid,in-interface,in-interface-list,out-interface,out-interface-list,src-address,dst-address,src-address-list,dst-address-list,dst-address-type,protocol,dst-port,src-port,connection-mark,new-connection-mark,new-routing-mark,passthrough,connection-state,connection-nat-state,packet-mark,routing-mark,ipsec-policy',
  'LIST':'.id,list,address,comment,disabled,dynamic,timeout',
- 'SCHED':'.id,name,comment,disabled,interval,on-event,policy,start-time',
+ 'SCHED':'.id,name,comment,disabled,interval,policy,start-time',
 }
 EXTRA={
  '/interface/wireguard/peers/print':'=.proplist=.id,interface,disabled,persistent-keepalive,last-handshake',
  '/interface/l2tp-client/print':'=.proplist=.id,name,running,disabled',
- '/interface/ethernet/switch/print':'=.proplist=.id,name,l3-hw-offloading',
+ '/interface/ethernet/switch/print':'=.proplist=.id,name,type,l3-hw-offloading',
+ '/system/resource/print':'=.proplist=board-name,version',
  '/interface/ethernet/switch/port/print':'=.proplist=.id,name,l3-hw-offloading',
  '/ip/route/print':'=.proplist=.id,dst-address,routing-table,active,hw-offloaded',
 }
@@ -29,8 +34,68 @@ def flag(v):return v in ('true','yes')
 def enabled():
     try:
         s=MARKER.lstat()
-        return stat.S_ISREG(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022 and MARKER.read_text().strip()=='R81_STRICT_FAILOVER_V1'
+        return stat.S_ISREG(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022 and MARKER.read_text().strip() in ('R81_STRICT_FAILOVER_V1','R81_STRICT_FAILOVER_V2')
     except OSError:return False
+
+def canary_allows(peer):
+    try:
+        st=CANARY.lstat()
+        need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022 and st.st_size<4096,'CANARY_FILE')
+        d=json.loads(CANARY.read_text())
+        need(isinstance(d,list) and all(isinstance(x,str) and ipaddress.IPv4Address(x) for x in d),'CANARY_FORMAT')
+        return peer in d
+    except FileNotFoundError:return True
+
+def sched_script_words(t):
+    return [PATHS['SCHED']+'print','=.proplist=.id,name,on-event','?name='+t]
+
+def conn_words(proto=None,oid=None):
+    if oid:
+        need(OID.fullmatch(oid),'FT_CONN_ID')
+        return [CONN+'print',CONN_FIELDS,'?.id='+oid]
+    need(proto in ('tcp','udp'),'FT_CONN_PROTO')
+    return [CONN+'print',CONN_FIELDS,'?protocol='+proto]
+
+def conn_tuple(r):
+    def endpoint(a,k):
+        v=r.get(a,'');p=r.get(k)
+        if ':' in v:
+            v,x=v.rsplit(':',1)
+            need(not p or p==x,'FT_CONN_PORT_DRIFT')
+            p=x
+        need(isinstance(p,str) and p.isdigit() and 1<=int(p)<=65535,'FT_CONN_PORT')
+        return ipaddress.IPv4Address(v),int(p)
+    need(r.get('protocol') in ('tcp','udp','6','17'),'FT_CONN_PROTO')
+    src,sp=endpoint('src-address','src-port');dst,dp=endpoint('dst-address','dst-port')
+    return str(src),sp,str(dst),dp,'tcp' if r['protocol'] in ('tcp','6') else 'udp'
+
+def conn_digest(r):
+    return hashlib.sha256(json.dumps(conn_tuple(r),separators=(',',':')).encode()).hexdigest()
+
+def fasttracked(r):
+    return flag(r.get('fasttrack')) or flag(r.get('hw-offload'))
+
+def selected(p,r):
+    src,sp,dst,dp,proto=conn_tuple(r);src=ipaddress.IPv4Address(src);dst=ipaddress.IPv4Address(dst)
+    t=p['tag'];lists={}
+    for a in p['items']:
+        f=a['fields']
+        if a['kind']=='LIST' and a.get('id') and not flag(f.get('disabled')):
+            lists.setdefault(f['list'],[]).append(ipaddress.IPv4Network(f['address']))
+    scopes=lists.get(t+'-src',[])
+    for a in p['items']:
+        f=a['fields']
+        if a['kind']!='FILTER' or '-guard-' not in f.get('comment','') or not a.get('id') or flag(f.get('disabled')):continue
+        if f.get('protocol')!=proto or not any(dst in n for n in lists.get(f['dst-address-list'],[])):continue
+        if 'dst-port' in f and dp not in port_set(f['dst-port']):continue
+        if 'src-address' in f:
+            if src not in ipaddress.IPv4Network(f['src-address']):continue
+        elif not any(src in n for n in scopes):
+            # Interface-only legacy selectors cannot be inferred from a
+            # conntrack tuple. Do not delete an unrelated connection.
+            need(not fasttracked(r),'FAILOVER_FT_SOURCE_UNPROVEN');continue
+        return True
+    return False
 
 def key(k,f):
     if k=='SCHED':return 'name:'+f['name']
@@ -74,6 +139,8 @@ def is_read(j,w):
     if w in [read_words('FILTER'),read_words('MANGLE')]:return True
     if not p:return False
     t=p['tag']
+    if w==sched_script_words(t):return True
+    if p.get('version')==7 and (w in [conn_words('tcp'),conn_words('udp')] or (p.get('flush_pending') and w==conn_words(oid=p['flush_pending']['id']))):return True
     if w==read_words('SCHED',t) or w in [read_words('LIST',t+'-'+k) for k in ('src','prefix','port','down')]:return True
     # Exact item lookup uses only an already journaled object key.
     return any(w==item_words(a) for a in p['items'])
@@ -83,23 +150,38 @@ def item_words(a):
     return [PATHS[k]+'print','=.proplist='+FIELDS[k],'?'+fld+'='+val]
 
 def wide_exchange(s,w,deadline,api):
-    # Wide *read* only; caller has already checked the exact allowlist.
+    # Long exact scheduler and connection-table responses require the
+    # actual transaction deadline, not a 2s idle-read timeout.
+    def readn(n):
+        out=bytearray()
+        while len(out)<n:
+            left=deadline-time.monotonic()
+            if left<=0:raise TimeoutError('FAILOVER_API_TIMEOUT')
+            s.settimeout(left);x=s.recv(n-len(out))
+            if not x:raise ConnectionError('FAILOVER_API_CLOSED')
+            out.extend(x)
+        return bytes(out)
     s.sendall(b''.join(api.encode_len(len(x.encode()))+x.encode() for x in w)+b'\0')
-    out=[];size=0
-    for _ in range(4098):
+    out=[];size=0;trap=False
+    conn=w[0]==CONN+'print';limit=32768 if conn else 4096
+    cap=16*1024*1024 if conn else 4*1024*1024
+    for _ in range(limit+3):
         parts=[]
         for __ in range(65):
-            b=api.read_exact(s,1,deadline)[0]
-            n=b if b<128 else ((b&63)<<8)|api.read_exact(s,1,deadline)[0] if b<192 else -1
+            b=readn(1)[0]
+            n=b if b<128 else ((b&63)<<8)|readn(1)[0] if b<192 else -1
             need(0<=n<16384,'FAILOVER_API_LENGTH')
-            x=api.read_exact(s,n,deadline).decode('utf-8') if n else None
-            if x is None:break
-            size+=len(x.encode());need(size<=4*1024*1024,'FAILOVER_READ_LIMIT');parts.append(x)
+            if not n:break
+            x=readn(n).decode('utf-8')
+            size+=n;need(size<=cap,'FAILOVER_READ_LIMIT');parts.append(x)
         else:raise ValueError('FAILOVER_SENTENCE_LIMIT')
         need(parts,'FAILOVER_EMPTY_REPLY')
-        if parts[0]=='!done':return out
+        if parts[0]=='!trap':trap=True;continue
+        if parts[0]=='!fatal':raise ConnectionError('FAILOVER_API_FATAL')
+        if parts[0]=='!done':
+            need(not trap,'FAILOVER_QUERY_REJECTED');return out
         if parts[0]=='!empty':continue
-        need(parts[0]=='!re' and len(out)<4096,'FAILOVER_QUERY_REJECTED')
+        need(parts[0]=='!re' and len(out)<limit and not trap,'FAILOVER_QUERY_REJECTED')
         row={}
         for x in parts[1:]:
             need(x.startswith('=') and '=' in x[1:],'FAILOVER_API_FIELD')
@@ -117,6 +199,9 @@ def words(k,op,f):
 
 def permit(j,w):
     p=state(j)
+    c=(p or {}).get('flush_pending')
+    if c and p.get('version')==7 and p.get('phase') in ('PREPARE','ACTIVE'):
+        if (isinstance(c.get('id'),str) and OID.fullmatch(c['id']) and re.fullmatch('[0-9a-f]{64}',c.get('digest','')) and w==[CONN+'remove','=.id='+c['id']]):return True
     if not p or not p.get('pending') or p['pending'].get('words')!=w:return False
     q=p['pending'];items=[a for a in p['items'] if a['kind']==q['kind'] and key(a['kind'],a['fields'])==q['key']]
     if len(items)!=1:return False
@@ -129,7 +214,7 @@ def permit(j,w):
     if op=='remove':return w==words(k,'remove',{'.id':a['id']})
     return False
 
-def shape(a,r,mutable=False):
+def shape(a,r,mutable=False,cleanup=False):
     k,f=a['kind'],a['fields']
     need(r and OID.fullmatch(r.get('.id','')) and not flag(r.get('dynamic')),'FAILOVER_ROW_ID')
     if a.get('id'):need(r['.id']==a['id'],'FAILOVER_ID_DRIFT')
@@ -140,7 +225,7 @@ def shape(a,r,mutable=False):
         if mutable and fld=='disabled':continue
         if k=='SCHED' and fld=='comment' and r.get(fld) in (None,''):continue
         need(comparable(fld,r.get(fld),val),'FAILOVER_SHAPE_'+fld.upper().replace('-','_'))
-    if not flag(r.get('disabled')):need(not flag(r.get('invalid')),'FAILOVER_INVALID_RULE')
+    if not cleanup and not flag(r.get('disabled')):need(not flag(r.get('invalid')),'FAILOVER_INVALID_RULE')
     if a.get('observed'):
         need(stable(a,r)==a['observed'],'FAILOVER_FULL_PROJECTION_DRIFT')
     return r
@@ -156,7 +241,15 @@ class Runtime:
         self.verified={}
     @property
     def p(self):return state(self.j)
-    def read(self,k,t=None):return self.call(read_words(k,t))
+    def read(self,k,t=None):
+        rs=self.call(read_words(k,t))
+        if k!='SCHED':return rs
+        rs=[r for r in rs if r.get('name')==t]
+        if not rs:return rs
+        need(len(rs)==1,'FAILOVER_SCHED_DUPLICATE')
+        sr=[r for r in self.call(sched_script_words(t)) if r.get('name')==t]
+        need(len(sr)==1 and sr[0].get('.id')==rs[0].get('.id') and sr[0].get('on-event'),'FAILOVER_SCHED_SCRIPT')
+        return [dict(rs[0],**{'on-event':sr[0]['on-event']})]
     def snapshot(self):
         t=self.p['tag']
         return {'FILTER':self.read('FILTER'),'MANGLE':self.read('MANGLE'),
@@ -167,13 +260,57 @@ class Runtime:
         rows=[r for r in ss[k] if r.get(fld)==val]
         need(len(rows)<=1,'FAILOVER_DUPLICATE');return rows[0] if rows else None
     def lookup(self,a):
-        return self.find(a,{a['kind']:self.call(item_words(a))})
+        k=a['kind'];rs=self.read(k,a['fields']['name']) if k=='SCHED' else self.call(item_words(a))
+        return self.find(a,{k:rs})
+    def checked(self,a,r=None,mutable=False,cleanup=False):
+        # RouterOS may report newly enabled filter/mangle rows as invalid
+        # briefly while the rule compilation completes. Never declare an
+        # active rule valid until actual readback changes.
+        if r is None:r=self.lookup(a)
+        for delay in (0,.2,.6,1.2,2.4,4):
+            if delay:time.sleep(delay);r=self.lookup(a)
+            try:return shape(a,r,mutable=mutable,cleanup=cleanup)
+            except ValueError as e:
+                if str(e)!='FAILOVER_INVALID_RULE' or delay==4:raise
+        raise ValueError('FAILOVER_INVALID_RULE')
+    def resolve_flush(self,allow_remove=True):
+        p=self.p;c=p.get('flush_pending')
+        if not c:return
+        rows=[r for r in self.call(conn_words(oid=c['id'])) if r.get('.id')==c['id']]
+        need(len(rows)<=1,'FT_CONN_DUPLICATE')
+        if rows:
+            r=rows[0]
+            if conn_digest(r)==c['digest'] and fasttracked(r) and selected(p,r) and allow_remove:
+                self.guard();self.call([CONN+'remove','=.id='+c['id']])
+                left=[z for z in self.call(conn_words(oid=c['id'])) if z.get('.id')==c['id']]
+                need(not left or all(conn_digest(z)!=c['digest'] for z in left),'FT_CONN_REMOVE_READBACK')
+        p['flush_pending']=None;self.save()
+    def drain_fasttrack(self):
+        if self.p.get('version')!=7:return 0
+        self.resolve_flush();total=0
+        for attempt in range(3):
+            todo=[]
+            for proto in ('tcp','udp'):
+                rs=self.call(conn_words(proto))
+                need(not rs or all('fasttrack' in r for r in rs),'FT_FLAG_UNAVAILABLE')
+                for r in rs:
+                    need(r.get('protocol') in (proto,{'tcp':'6','udp':'17'}[proto]),'FT_CONN_QUERY_DRIFT')
+                    if not fasttracked(r):continue
+                    need(OID.fullmatch(r.get('.id','')),'FT_CONN_ID')
+                    if selected(self.p,r):todo.append(r)
+            if not todo:return total
+            need(len(todo)<=2048,'FT_SELECTED_DRAIN_LIMIT')
+            for r in todo:
+                self.guard()
+                self.p['flush_pending']={'id':r['.id'],'digest':conn_digest(r)};self.save()
+                self.resolve_flush();total+=1
+        raise ValueError('FAILOVER_FT_SELECTED_REMAINS')
     def mutate(self,k,op,args,a):
         self.guard();p=self.p;need(not p.get('pending'),'FAILOVER_PENDING')
         p['pending']={'kind':k,'op':op,'key':key(k,a['fields']),'words':words(k,op,args)}
         self.save();self.call(p['pending']['words'])
     def done(self):self.p['pending']=None;self.save()
-    def resolve(self,ss=None):
+    def resolve(self,ss=None,cleanup=False):
         if not self.p:return
         p=self.p;q=p.get('pending')
         if not q:return
@@ -182,27 +319,30 @@ class Runtime:
         # Re-read exact ownership; unknown partial writes remain in journal.
         r=self.find(a,ss or self.snapshot())
         if q['op']=='add':
-            if r:shape(a,r);a['id']=r['.id'];a['observed']=stable(a,r)
+            if r:r=self.checked(a,r,cleanup=cleanup);a['id']=r['.id'];a['observed']=stable(a,r)
         elif q['op']=='set':
             need(r and r['.id']==a.get('id'),'FAILOVER_PENDING_ID')
-            shape(a,r,mutable=True)
+            r=self.checked(a,r,mutable=True,cleanup=cleanup)
             want=dict(z[1:].split('=',1) for z in q['words'][1:])
             need(set(want)=={'.id','disabled'},'FAILOVER_PENDING_SET')
             a['fields']['disabled']='true' if flag(r.get('disabled')) else 'false'
         elif q['op']=='remove':
-            if r:shape(a,r)
+            if r:self.checked(a,r,cleanup=cleanup)
             else:a['id']=None;a.pop('observed',None)
         else:raise ValueError('FAILOVER_PENDING_OP')
         self.done()
-    def verify(self,ss=None):
+    def verify(self,ss=None,cleanup=False,strict=False):
         self.verified={}
         if not self.p:return {}
-        self.resolve(ss);ss=self.snapshot() if ss is None else ss
+        # Before base projection, PREPARE rows may be invalid. Their exact
+        # ownership is still checked, but they are NOT accepted as strict.
+        projected=cleanup or (not strict and self.p['phase'] in ('PREPARE','WITHDRAW'))
+        self.resolve(ss,cleanup=projected);ss=self.snapshot() if ss is None else ss
         t=self.p['tag']
         for a in self.p['items']:
             r=self.find(a,ss)
             if a.get('id'):
-                shape(a,r);self.verified[(a['kind'],r['.id'])]=copy.deepcopy(r)
+                r=self.checked(a,r,cleanup=projected);self.verified[(a['kind'],r['.id'])]=copy.deepcopy(r)
             else:need(not r,'FAILOVER_UNTRACKED_ROW')
         for k,rows in ss.items():
             for r in rows:
@@ -217,7 +357,7 @@ class Runtime:
             if q is None:out.append(r);continue
             # Reduced legacy print need not include every field, but no
             # contradictory field may be silently hidden from its controller.
-            need(all(q.get(a)==b for a,b in r.items() if a in q and a!='packets'
+            need(all(q.get(a)==b for a,b in r.items() if a in q and a not in ('packets','invalid')
                  and not (q.get('chain','').endswith('-state') and a in ('comment','disabled'))),'FAILOVER_PROJECTION_DRIFT')
         return out
     def add(self,a,ss,anchor=None):
@@ -225,40 +365,48 @@ class Runtime:
         f=dict(a['fields'])
         if anchor:f['place-before']=anchor
         self.mutate(k,'add',f,a)
-        r=self.lookup(a);shape(a,r);a['id']=r['.id'];a['observed']=stable(a,r);self.done()
+        r=self.checked(a);a['id']=r['.id'];a['observed']=stable(a,r);self.done()
     def set_enabled(self,a,enabled):
-        k=a['kind'];r=self.lookup(a);shape(a,r)
+        k=a['kind'];r=self.checked(a,cleanup=True)
         want='false' if enabled else 'true'
-        if flag(r.get('disabled'))==flag(want):return
+        if flag(r.get('disabled'))==flag(want):
+            self.checked(a,r);return
         self.mutate(k,'set',{'.id':a['id'],'disabled':want},a)
-        r=self.lookup(a);shape(a,r,mutable=True)
+        r=self.checked(a,mutable=True)
         need(flag(r.get('disabled'))==flag(want),'FAILOVER_ENABLE_READBACK')
         a['fields']['disabled']=want;self.done()
     def remove(self,a):
         if not a.get('id'):return
-        k=a['kind'];r=self.lookup(a);shape(a,r)
+        k=a['kind'];r=self.checked(a,cleanup=self.p['phase']=='WITHDRAW')
         self.mutate(k,'remove',{'.id':a['id']},a)
         need(self.lookup(a) is None,'FAILOVER_REMOVE_READBACK')
         a['id']=None;a.pop('observed',None);self.done()
     def safe_receivers(self,version):
-        ss=self.snapshot() if self.p else {'FILTER':self.read('FILTER')}
-        # Do not turn off unrelated FastTrack rules or hardware offload.
-        # A router needing acceleration proof remains on its original policy.
-        need(not any(r.get('action')=='fasttrack-connection' and not flag(r.get('disabled')) and not flag(r.get('dynamic')) for r in ss['FILTER']),'FAILOVER_FASTTRACK_REVIEW')
+        rows=self.read('FILTER')
+        ft=[r for r in rows if r.get('action')=='fasttrack-connection' and not flag(r.get('disabled')) and not flag(r.get('dynamic'))]
+        need(not ft or (version==7 and len(ft)==1 and ft[0].get('connection-mark')=='no-mark' and not flag(ft[0].get('invalid')) and (self.j.get('fasttrack') or {}).get('.id')==ft[0].get('.id')),'FAILOVER_FASTTRACK_REVIEW')
+        self.fasttrack=bool(ft)
         if version==7:
-            for path in ('/interface/ethernet/switch/print','/interface/ethernet/switch/port/print','/ip/route/print'):
-                rs=self.call([path,EXTRA[path]])
-                need(not any(flag(r.get('l3-hw-offloading')) or (r.get('dst-address')=='0.0.0.0/0' and flag(r.get('hw-offloaded'))) for r in rs),'FAILOVER_HARDWARE_REVIEW')
-                if path=='/interface/ethernet/switch/print':
-                    need(not rs or all(r.get('l3-hw-offloading') in ('false','no') for r in rs),'FAILOVER_HARDWARE_UNKNOWN')
+            platform=self.call(['/system/resource/print',EXTRA['/system/resource/print']])
+            need(len(platform)==1,'FAILOVER_PLATFORM')
+            model=platform[0].get('board-name')
+            switches=self.call(['/interface/ethernet/switch/print',EXTRA['/interface/ethernet/switch/print']])
+            ports=self.call(['/interface/ethernet/switch/port/print',EXTRA['/interface/ethernet/switch/port/print']])
+            routes=self.call(['/ip/route/print',EXTRA['/ip/route/print']])
+            need(not any(flag(r.get('l3-hw-offloading')) for r in switches+ports) and not any(flag(r.get('hw-offloaded')) for r in routes),'FAILOVER_HARDWARE_REVIEW')
+            # These exact hardware models/chips are not in the official
+            # RouterOS L3HW device support table. Do not infer unknown
+            # switch capabilities from an absent property alone.
+            known=model in NO_L3HW and switches and all(r.get('type') in NO_L3HW[model] for r in switches)
+            need(not switches or known or all(r.get('l3-hw-offloading') in ('false','no') for r in switches),'FAILOVER_HARDWARE_UNKNOWN')
             r=[x for x in self.call(['/interface/wireguard/peers/print',EXTRA['/interface/wireguard/peers/print']]) if x.get('interface')=='genius-auto-vpn-r16']
             need(len(r)==1 and not flag(r[0].get('disabled')) and r[0].get('persistent-keepalive') in ('25','25s','00:00:25') and bool(r[0].get('last-handshake')),'FAILOVER_WG_WITNESS')
         else:
             r=[x for x in self.call(['/interface/l2tp-client/print',EXTRA['/interface/l2tp-client/print']]) if x.get('name')=='genius-l2tp-r70']
             need(len(r)==1 and flag(r[0].get('running')),'FAILOVER_L2TP_WITNESS')
     def observe(self):
-        ss=self.snapshot();a=next(a for a in self.p['items'] if a['kind']=='FILTER' and a['fields'].get('chain')==self.p['tag']+'-state')
-        r=self.find(a,ss);shape(a,r)
+        a=next(a for a in self.p['items'] if a['kind']=='FILTER' and a['fields'].get('chain')==self.p['tag']+'-state')
+        r=self.lookup(a);shape(a,r)
         n,m,loc,tick=r['comment'].split(':');leases=self.read('LIST',self.p['tag']+'-down')
         return {'local':loc,'missed':int(m),'counter':int(n),'tick':int(tick),'wan_leases':len(leases),'healthy':not flag(r.get('disabled'))}
     def qualify(self,rx):
@@ -267,14 +415,14 @@ class Runtime:
         # common heartbeat service or touch any existing customer rule.
         self.set_enabled(rx,False)
         try:
-            end=time.monotonic()+22;good=0;started=time.monotonic();last=None;ticks=set()
+            end=time.monotonic()+45;good=0;started=time.monotonic();last=None;ticks=set()
             while time.monotonic()<end:
                 self.guard();o=self.observe()
                 if o['local']=='U' and o['healthy'] and not o['wan_leases'] and not o['missed'] and (last is None or o['counter']==last):good+=1
                 else:good=0;ticks.clear()
                 if good:ticks.add(o['tick'])
                 last=o['counter']
-                if good>=6 and len(ticks)>=4 and time.monotonic()-started>=12:return
+                if good>=4 and len(ticks)>=4 and time.monotonic()-started>=12:return
                 time.sleep(2)
             raise ValueError('FAILOVER_LOCAL_WITNESS_NOT_PROVEN')
         finally:self.set_enabled(rx,True)
@@ -309,12 +457,15 @@ class Runtime:
         items=self.merge(specs);ss=self.snapshot();t=self.p['tag']
         for a in items:
             k,f=a['kind'],a['fields']
-            if k!='LIST' and not (k=='FILTER' and '-guard-' in f.get('comment','')):continue
+            if k!='LIST' and not (k=='FILTER' and '-guard-' in f.get('comment','')) and not (k=='MANGLE' and '-shield-' in f.get('comment','')):continue
             if not a.get('id'):
-                anchor=next((r['.id'] for r in ss.get(k,[]) if k=='FILTER' and r.get('chain')=='forward' and not flag(r.get('dynamic')) and not r.get('comment','').startswith(t)),None)
+                anchor=next((r['.id'] for r in ss.get(k,[]) if k in ('FILTER','MANGLE') and r.get('chain')==f.get('chain') and not flag(r.get('dynamic')) and not r.get('comment','').startswith(t)),None)
                 self.add(a,ss,anchor)
-            if k=='FILTER':self.set_enabled(a,True)
-        self.verify()
+            if k in ('FILTER','MANGLE'):self.set_enabled(a,True)
+        self.verify();self.order(self.snapshot())
+        if self.p.get('version')==7:
+            self.safe_receivers(7)
+            if self.fasttrack:self.drain_fasttrack()
     def before_prefix(self,targets):
         if not self.p or not targets:return
         self.prepare_guards([('LIST',static_entry(self.p['tag'],'prefix',p)) for p in canonical(targets)])
@@ -331,8 +482,10 @@ class Runtime:
         if v==7:marks.insert(0,self.j['tag'])
         proposal=rule_plan(v,identity,peer,canonical(targets),canonical(draft['timed_static_admission_prefixes']),prefix,sels,scopes,marks)
         proposal=strengthen(proposal,marks)
-        self.prepare_guards([(k,f) for k,f in proposal['resources'] if k=='LIST' or (k=='FILTER' and '-guard-' in f.get('comment',''))])
+        self.prepare_guards([(k,f) for k,f in proposal['resources'] if k=='LIST' or (k=='FILTER' and '-guard-' in f.get('comment','')) or (k=='MANGLE' and '-shield-' in f.get('comment',''))])
     def sync(self,v,identity,peer,targets,ports):
+        need(canary_allows(peer),'FAILOVER_CANARY_WAITING')
+        need(not self.p or self.p['phase']!='WITHDRAW','FAILOVER_WITHDRAW_PENDING')
         plan=self.compile(v,identity,peer,targets,ports)
         t=plan['tag'];specs=plan['resources']
         sig=hashlib.sha256(json.dumps(specs,sort_keys=True).encode()).hexdigest()
@@ -373,9 +526,10 @@ class Runtime:
         # witness must have remained UP with no WAN lease during qualification.
         for k in ('FILTER','MANGLE'):
             for a in items:
-                if a['kind']==k and ('-guard-' in a['fields'].get('comment','') or '-old-wan-fence' in a['fields'].get('comment','') or '-track-' in a['fields'].get('comment','') or '-wan-' in a['fields'].get('comment','')):
+                if a['kind']==k and ('-guard-' in a['fields'].get('comment','') or '-old-wan-fence' in a['fields'].get('comment','') or '-track-' in a['fields'].get('comment','') or '-wan-' in a['fields'].get('comment','') or '-shield-' in a['fields'].get('comment','')):
                     self.set_enabled(a,True)
-        ss=self.verify();self.order(ss)
+        ss=self.verify(strict=True);self.order(ss)
+        if v==7 and getattr(self,'fasttrack',False):self.drain_fasttrack()
         desired={(a['kind'],key(a['kind'],a['fields'])) for a in items}
         obsolete=[a for a in self.p['items'] if (a['kind'],key(a['kind'],a['fields'])) not in desired]
         for k in ('MANGLE','FILTER','LIST'):
@@ -383,7 +537,7 @@ class Runtime:
                 if a['kind']==k:self.remove(a)
         need(not any(a.get('id') for a in obsolete),'FAILOVER_OBSOLETE_REMAINS')
         self.p['items']=items;self.p['revision']=sig
-        self.p['phase']='ACTIVE';self.p['local_heartbeat_absence']='PASS';self.save()
+        self.p['phase']='ACTIVE';self.p['local_heartbeat_absence']='PASS';self.p['fasttrack_exclusion']='PASS';self.save()
         self.verify();return True
     def order(self,ss,include_disabled=False):
         t=self.p['tag']
@@ -400,7 +554,7 @@ class Runtime:
         self.save()
     def withdraw(self):
         if not self.p:return
-        self.verify();self.p['phase']='WITHDRAW';self.save()
+        self.verify(cleanup=True);self.p['phase']='WITHDRAW';self.resolve_flush(allow_remove=False);self.save()
         for k in ('SCHED','MANGLE','FILTER','LIST'):
             for a in self.p['items']:
                 if a['kind']==k:self.remove(a)
