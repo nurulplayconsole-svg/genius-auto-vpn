@@ -894,7 +894,7 @@ NV_FIELDS={
  TABLE:'name,fib,dynamic,invalid,disabled',
  RULE:'comment,src-address,dst-address,action,table,interface,routing-mark,disabled,dynamic,inactive,invalid',
  FILTER:'comment,chain,action,jump-target,src-address,dst-address,in-interface,out-interface,disabled,dynamic,invalid,packets',
- NAT:'comment,chain,action,src-address,dst-address,out-interface,disabled,dynamic,invalid,packets',
+ NAT:'comment,chain,action,src-address,dst-address,out-interface,to-addresses,to-ports,disabled,dynamic,invalid,packets',
 }
 def nv_plan(tag,public,server,address,endpoint,port,listen):
     wire=tag+'w';table=tag+'t';src=str(ipaddress.IPv4Interface(address).ip);target=DEST+'/32'
@@ -1022,11 +1022,56 @@ def nv_dynamic_forward_proof(rs,row):
     details['target_class']=target if target in ('hs-unauth','hs-unauth-to') else 'custom'
     return safe,reason,details
 
-def nv_effective(rs,chain,report=False):
-    # Keep every potentially bypassing rule. For forward only, a dynamic
-    # drop/reject (or jump whose complete reachable graph cannot accept)
-    # is harmless to the two later DROP fences and need not be moved.
-    # Do not weaken output or srcnat precedence checks.
+def nv_ipv4_selector_excludes(value,ip):
+    # Only positive proof of disjointness can justify ignoring a rule.
+    # Unknown syntax, missing/default selector and malformed values cannot.
+    if not isinstance(value,str) or not value:return False
+    negate=value.startswith('!');v=value[1:] if negate else value
+    try:
+        if '-' in v:
+            lo,hi=map(ipaddress.IPv4Address,v.split('-'))
+            if lo>hi:return False
+            match=lo<=ip<=hi
+        else:match=ip in ipaddress.IPv4Network(v,strict=False)
+    except (ValueError,TypeError):return False
+    return match if negate else not match
+
+def nv_dynamic_nat_proof(row,scope,masquerade_mode=None):
+    # An earlier dynamic NAT rule is not moved or changed. A disjoint
+    # source/destination selector is sufficient regardless of other matchers.
+    # For a possibly matching masquerade, RouterOS selects the address of
+    # the outgoing interface. Permit only an exact source-bound test on an
+    # owned WG with a single IPv4 address equal to the test source, with no
+    # explicit address or port translation. PLAN_ONLY is only for disabled
+    # staging; SOLE_SOURCE requires freshly proven sole address before probes.
+    if not scope or row.get('chain')!='srcnat' or not switch_set(row,'dynamic') or switch_set(row,'invalid'):
+        return False,'NAT_DYNAMIC_SCOPE_UNKNOWN',{}
+    if row.get('action')!='masquerade':
+        return False,'NAT_DYNAMIC_ACTION_UNPROVEN',{}
+    src=ipaddress.IPv4Interface(scope['src-address']).ip
+    dst=ipaddress.IPv4Interface(scope['dst-address']).ip
+    wire=scope['out-interface']
+    for k,ip in (('src-address',src),('dst-address',dst)):
+        if nv_ipv4_selector_excludes(row.get(k),ip):
+            return True,None,{'proof':'DISJOINT_IPV4_SELECTOR','selector':k}
+    # Check an EXACT interface selector, not a list / unresolved numeric ID.
+    v=row.get('out-interface','')
+    # A fresh random name is reserved by the owned plan; exact differing
+    # names and an exact negation of the owned interface are disjoint.
+    if v=='!'+wire:
+        return True,None,{'proof':'DISJOINT_OUTPUT_INTERFACE'}
+    if isinstance(v,str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',v) and v not in (wire,'all','none'):
+        return True,None,{'proof':'DISJOINT_OUTPUT_INTERFACE'}
+    if any(row.get(k) not in (None,'') for k in ('to-addresses','to-ports')):
+        return False,'NAT_EXPLICIT_TRANSLATION_REVIEW',{}
+    if masquerade_mode in ('PLAN_ONLY','SOLE_SOURCE'):
+        return True,None,{'proof':'MASQUERADE_OWNED_SINGLE_SOURCE','identity_proven':masquerade_mode=='SOLE_SOURCE','staging_only':masquerade_mode=='PLAN_ONLY'}
+    return False,'NAT_MASQUERADE_IDENTITY_UNPROVEN',{}
+
+def nv_effective(rs,chain,report=False,nat_scope=None,masquerade_mode=None):
+    # Keep every potentially bypassing rule. Ignore only proven dynamic
+    # forward nonaccepting actions or a narrowly proven srcnat masquerade.
+    # Do not weaken output/static precedence.
     result=[]
     for row in rs:
         if row.get('chain')!=chain or switch_set(row,'disabled'):continue
@@ -1037,8 +1082,29 @@ def nv_effective(rs,chain,report=False):
                 action=row.get('action')
                 emit('NONVRF_DYNAMIC_FORWARD_PROOF',dict(action=action if action in ('drop','reject','jump','accept','return','fasttrack-connection') else 'other',safe=safe,reason=reason,**details))
             if safe:continue
+        if chain=='srcnat' and switch_set(row,'dynamic') and nat_scope is not None:
+            safe,reason,details=nv_dynamic_nat_proof(row,nat_scope,masquerade_mode)
+            if report:
+                emit('NONVRF_DYNAMIC_SRCNAT_PROOF',dict(action='masquerade' if row.get('action')=='masquerade' else 'other',safe=safe,reason=reason,**details))
+            if safe:continue
         result.append(row)
     return result
+
+def nv_fence_effective(reader,path,chain,items,report=False,masquerade_mode=None):
+    return nv_effective(nv_firewall_rows(reader,path),chain,report=report,
+        nat_scope=items[6]['match'] if path==NAT else None,masquerade_mode=masquerade_mode)
+
+def nv_single_wg_source(reader,items):
+    # Verify actual complete address readback, not just the journaled row.
+    # Use both configured/actual interface, including disabled/dynamic
+    # addresses conservatively: any extra address blocks identity proof.
+    wire=items[0]['match']['name'];source=items[7]['match']['address']
+    rs=rows(reader,ADDR,'address,interface,actual-interface,disabled,invalid,dynamic,vrf')
+    relevant=[r for r in rs if r.get('interface')==wire or r.get('actual-interface')==wire]
+    need(len(relevant)==1,'NV_MASQUERADE_SINGLE_IPV4_SOURCE')
+    r=relevant[0]
+    need(r.get('.id')==items[7]['id'] and r.get('address')==source and r.get('interface')==wire and r.get('actual-interface')==wire and r.get('vrf')=='main' and not any(switch_set(r,k) for k in ('disabled','invalid','dynamic')),'NV_MASQUERADE_SOURCE_IDENTITY')
+    return 'SOLE_SOURCE'
 
 def nv_chain_first(reader,a):
     chain=a['match']['chain']
@@ -1075,7 +1141,7 @@ def nv_guard_stage(reader,call,items,baseline):
     need(nv_foreign_order(reader,items)==baseline,'NV_FOREIGN_ORDER_DRIFT')
     for path,chain,owned in nv_fence_groups(items):
         for a in owned:nv_check(reader,a)
-        real=nv_effective(nv_firewall_rows(reader,path),chain,report=True)
+        real=nv_fence_effective(reader,path,chain,items,report=True,masquerade_mode='PLAN_ONLY')
         nv_order_diag(path,chain,real,owned,'INITIAL')
         if nv_order_good(real,owned):continue
         ids={a['id'] for a in owned}
@@ -1083,7 +1149,7 @@ def nv_guard_stage(reader,call,items,baseline):
         anchor=next((r for r in real if r.get('.id') not in ids),None)
         need(anchor is not None and not switch_set(anchor,'dynamic') and OID.fullmatch(anchor.get('.id','')),'NV_FENCE_DYNAMIC_OR_UNKNOWN_ANCHOR')
         for a in owned:
-            current=nv_effective(nv_firewall_rows(reader,path),chain)
+            current=nv_fence_effective(reader,path,chain,items,masquerade_mode='PLAN_ONLY')
             live_anchor=next((r for r in current if r.get('.id') not in ids),None)
             need(live_anchor is not None and live_anchor.get('.id')==anchor['.id'] and not switch_set(live_anchor,'dynamic'),'NV_FENCE_ANCHOR_DRIFT')
             nv_check(reader,a)
@@ -1095,17 +1161,17 @@ def nv_guard_stage(reader,call,items,baseline):
                 nv_check(reader,a)
                 need(nv_foreign_order(reader,items)==baseline,'NV_FOREIGN_ORDER_DRIFT')
                 emit('NONVRF_FENCE_MOVE',{'chain':chain,'owned_only':True,'foreign_order_unchanged':True})
-        real=nv_effective(nv_firewall_rows(reader,path),chain)
+        real=nv_fence_effective(reader,path,chain,items,masquerade_mode='PLAN_ONLY')
         nv_order_diag(path,chain,real,owned,'AFTER_OWNED_MOVE')
         need(nv_order_good(real,owned),'NV_FENCE_ORDER')
-    nv_guard_order(reader,items)
+    nv_guard_order(reader,items,masquerade_mode='PLAN_ONLY')
     need(nv_foreign_order(reader,items)==baseline,'NV_FOREIGN_ORDER_DRIFT')
 
-def nv_guard_order(reader,items):
+def nv_guard_order(reader,items,masquerade_mode=None):
     for path,chain,owned in nv_fence_groups(items):
-        real=nv_effective(nv_firewall_rows(reader,path),chain)
+        real=nv_fence_effective(reader,path,chain,items,report=path==NAT and masquerade_mode=='SOLE_SOURCE',masquerade_mode=masquerade_mode)
         if not nv_order_good(real,owned):
-            if chain=='forward':nv_effective(nv_firewall_rows(reader,path),chain,report=True)
+            if chain in ('forward','srcnat'):nv_fence_effective(reader,path,chain,items,report=True,masquerade_mode=masquerade_mode)
             nv_order_diag(path,chain,real,owned,'GUARD_REVIEW')
             raise ValueError('NV_FENCE_ORDER')
         for a in owned:nv_check(reader,a)
@@ -1139,7 +1205,8 @@ def nv_route_guard(reader,items,anchor,endpoint,port,main_paths):
         rs=[r for r in rows(reader,path,ROUTE_DIAG,['?routing-table='+table]) if r.get('routing-table')==table]
         need(len(rs)==1,'NV_TABLE_NOT_EXCLUSIVE')
         r=rs[0];need(r.get('dst-address')==target and r.get('gateway') in (wire,wire+'@main') and r.get('immediate-gw') in (wire,wire+'@main',DEST+'%'+wire) and (switch_set(r,'active') or r.get('contribution')=='active') and not any(switch_set(r,k) for k in ('disabled','inactive','invalid','unreachable','blackhole','filtered','ecmp')),'NV_ROUTE_NOT_ACTIVE')
-    nv_guard_order(reader,items)
+    # Revalidate the masquerade's source identity on every guarded probe.
+    nv_guard_order(reader,items,masquerade_mode=nv_single_wg_source(reader,items))
     p=nv_check(reader,items[2])
     need(fresh_peer(p,endpoint,port),'NV_HANDSHAKE')
     # Only the private /32 connected route may appear in main; the test
@@ -1245,6 +1312,14 @@ def nonvrf_job(version,peer,binding,base_journal,reader,call):
         if not safe:
             nv_effective(frows,'forward',report=True)
             raise ValueError(reason or 'NV_DYNAMIC_FORWARD_PREFLIGHT')
+    nrows=nv_firewall_rows(reader,NAT)
+    for row in nrows:
+        if row.get('chain')!='srcnat' or switch_set(row,'disabled'):continue
+        if not switch_set(row,'dynamic'):break
+        if row.get('action')=='passthrough':continue
+        safe,reason,details=nv_dynamic_nat_proof(row,items[6]['match'],'PLAN_ONLY')
+        emit('NONVRF_DYNAMIC_SRCNAT_PREFLIGHT',dict(safe=safe,reason=reason,action='masquerade' if row.get('action')=='masquerade' else 'other',**details))
+        need(safe,reason or 'NV_DYNAMIC_SRCNAT_PREFLIGHT')
     j={'schema':2,'route_mode':'NONVRF_POLICY','binding':binding,'peer':peer,'tag':tag,'items':items,'foreign_order':baseline}
     nv_validate(j,binding);journal.save(j)
     emit('NONVRF_STAGE',{'router':NAME,'wan_interface':wan,'source_bound':True,'customer_forwarding':False,'upgrade_or_reboot':False,'planned_objects':len(items)})
@@ -1284,7 +1359,7 @@ def nonvrf_job(version,peer,binding,base_journal,reader,call):
             need(nv_foreign_order(reader,items)==baseline,'NV_FOREIGN_ORDER_DRIFT')
             return nv_route_guard(reader,items,anchor,endpoint,port,main_paths)
         q=guard()
-        emit('NONVRF_ROUTE_PROOF',{'router':NAME,'fib_active':True,'lookup_only':True,'output_fence':True,'forward_fences':True,'main_destination_unchanged':True,'handshake':True})
+        emit('NONVRF_ROUTE_PROOF',{'router':NAME,'fib_active':True,'lookup_only':True,'output_fence':True,'forward_fences':True,'main_destination_unchanged':True,'handshake':True,'sole_owned_wg_ipv4_source':True})
         def measure():
             q=nv_check(reader,items[2]);need(fresh_peer(q,endpoint,port),'NV_MEASURE_HANDSHAKE')
             return (counter(q,'rx'),counter(q,'tx'))
