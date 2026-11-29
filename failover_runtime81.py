@@ -75,27 +75,34 @@ def conn_digest(r):
 def fasttracked(r):
     return flag(r.get('fasttrack')) or flag(r.get('hw-offload'))
 
-def selected(p,r):
-    src,sp,dst,dp,proto=conn_tuple(r);src=ipaddress.IPv4Address(src);dst=ipaddress.IPv4Address(dst)
+def selection(p):
+    # Compile only the exact journaled, enabled selectors once per scan.
+    # The live ID/tuple is still re-read before each removal.
     t=p['tag'];lists={}
     for a in p['items']:
         f=a['fields']
         if a['kind']=='LIST' and a.get('id') and not flag(f.get('disabled')):
             lists.setdefault(f['list'],[]).append(ipaddress.IPv4Network(f['address']))
-    scopes=lists.get(t+'-src',[])
+    scopes=tuple(lists.get(t+'-src',[]));rules=[]
     for a in p['items']:
         f=a['fields']
         if a['kind']!='FILTER' or '-guard-' not in f.get('comment','') or not a.get('id') or flag(f.get('disabled')):continue
-        if f.get('protocol')!=proto or not any(dst in n for n in lists.get(f['dst-address-list'],[])):continue
-        if 'dst-port' in f and dp not in port_set(f['dst-port']):continue
-        if 'src-address' in f:
-            if src not in ipaddress.IPv4Network(f['src-address']):continue
-        elif not any(src in n for n in scopes):
-            # Interface-only legacy selectors cannot be inferred from a
-            # conntrack tuple. Do not delete an unrelated connection.
-            need(not fasttracked(r),'FAILOVER_FT_SOURCE_UNPROVEN');continue
-        return True
-    return False
+        rules.append((f['protocol'],tuple(lists.get(f['dst-address-list'],[])),
+                      port_set(f['dst-port']) if 'dst-port' in f else None,
+                      ipaddress.IPv4Network(f['src-address']) if 'src-address' in f else None))
+    def match(r):
+        src,sp,dst,dp,proto=conn_tuple(r);src=ipaddress.IPv4Address(src);dst=ipaddress.IPv4Address(dst)
+        for protocol,nets,ports,source in rules:
+            if protocol!=proto or (ports is not None and dp not in ports) or not any(dst in n for n in nets):continue
+            if source is not None:
+                if src not in source:continue
+            elif not any(src in n for n in scopes):
+                need(not fasttracked(r),'FAILOVER_FT_SOURCE_UNPROVEN');continue
+            return True
+        return False
+    return match
+
+def selected(p,r):return selection(p)(r)
 
 def key(k,f):
     if k=='SCHED':return 'name:'+f['name']
@@ -150,7 +157,28 @@ def item_words(a):
     k,f=a['kind'],a['fields'];fld,val=key(k,f).split(':',1)
     return [PATHS[k]+'print','=.proplist='+FIELDS[k],'?'+fld+'='+val]
 
+class QueryTrap(ValueError):
+    def __init__(self,command,kind):
+        super().__init__('FAILOVER_QUERY_REJECTED')
+        self.command=command;self.kind=kind
+
+def trap_kind(parts):
+    msg=next((x[9:].lower() for x in parts if x.startswith('=message=')),'')
+    for pattern,kind in ((r'no such item|invalid internal item|item not found|no such connection','ITEM_ABSENT'),
+        (r'not enough permissions|permission denied|not permitted|not allowed','PERMISSION'),
+        (r'unknown parameter|invalid argument|invalid value|input does not match|unknown property','ARGUMENT'),
+        (r'busy|timeout|timed out|interrupted','BUSY')):
+        if re.search(pattern,msg):return kind
+    return 'OTHER'
+
 def wide_exchange(s,w,deadline,api):
+    for attempt in range(2):
+        try:return wide_exchange_once(s,w,deadline,api)
+        except QueryTrap as exc:
+            if attempt or not w[0].endswith('/print') or exc.kind in ('PERMISSION','ARGUMENT') or time.monotonic()+.2>=deadline:raise
+            time.sleep(.15)
+
+def wide_exchange_once(s,w,deadline,api):
     # Long exact scheduler and connection-table responses require the
     # actual transaction deadline, not a 2s idle-read timeout.
     def readn(n):
@@ -163,7 +191,7 @@ def wide_exchange(s,w,deadline,api):
             out.extend(x)
         return bytes(out)
     s.sendall(b''.join(api.encode_len(len(x.encode()))+x.encode() for x in w)+b'\0')
-    out=[];size=0;trap=False
+    out=[];size=0;trap=None
     conn=w[0]==CONN+'print';limit=32768 if conn else 4096
     cap=16*1024*1024 if conn else 4*1024*1024
     for _ in range(limit+3):
@@ -177,10 +205,11 @@ def wide_exchange(s,w,deadline,api):
             size+=n;need(size<=cap,'FAILOVER_READ_LIMIT');parts.append(x)
         else:raise ValueError('FAILOVER_SENTENCE_LIMIT')
         need(parts,'FAILOVER_EMPTY_REPLY')
-        if parts[0]=='!trap':trap=True;continue
+        if parts[0]=='!trap':trap=trap_kind(parts);continue
         if parts[0]=='!fatal':raise ConnectionError('FAILOVER_API_FATAL')
         if parts[0]=='!done':
-            need(not trap,'FAILOVER_QUERY_REJECTED');return out
+            if trap:raise QueryTrap(w[0],trap)
+            return out
         if parts[0]=='!empty':continue
         need(parts[0]=='!re' and len(out)<limit and not trap,'FAILOVER_QUERY_REJECTED')
         row={}
@@ -238,7 +267,15 @@ def stable(a,r):
 
 class Runtime:
     def __init__(self,j,save,call,guard):
-        self.j,self.save,self.call,self.guard=j,save,call,guard
+        self.j,self.save,self.guard=j,save,guard
+        def traced(words):
+            try:return call(words)
+            except QueryTrap as exc:
+                if self.p:
+                    self.p['last_api_trap']={'command':exc.command,'kind':exc.kind,'updated':int(time.time())}
+                    self.save()
+                raise
+        self.call=traced
         self.verified={}
     @property
     def p(self):return state(self.j)
@@ -316,7 +353,7 @@ class Runtime:
             if conn_digest(r)==c['digest'] and fasttracked(r) and selected(p,r) and allow_remove:
                 self.guard()
                 try:self.call([CONN+'remove','=.id='+c['id']])
-                except ValueError as exc:
+                except QueryTrap as exc:
                     # A connection may expire before the remove arrives.
                     # Only a fully drained API trap can be followed by a
                     # readback; transport failure remains pending.
@@ -335,6 +372,7 @@ class Runtime:
     def drain_fasttrack(self):
         if self.p.get('version')!=7:return 0
         self.resolve_flush();total=0
+        match=selection(self.p)
         for attempt in range(3):
             todo=[]
             for proto in ('tcp','udp'):
@@ -344,7 +382,7 @@ class Runtime:
                     need(r.get('protocol') in (proto,{'tcp':'6','udp':'17'}[proto]),'FT_CONN_QUERY_DRIFT')
                     if not fasttracked(r):continue
                     need(OID.fullmatch(r.get('.id','')),'FT_CONN_ID')
-                    if selected(self.p,r):todo.append(r)
+                    if match(r):todo.append(r)
             if not todo:return total
             need(len(todo)<=2048,'FT_SELECTED_DRAIN_LIMIT')
             for r in todo:
