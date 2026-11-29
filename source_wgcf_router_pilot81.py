@@ -589,6 +589,72 @@ def set_preferred_source(reader,call,items,anchor,peer,j,journal,source):
     need(active,'PREF_SRC_ROUTE_INACTIVE')
     return verified and d['pref_src_rib_proven']
 
+def inspect_source_routes(lookup,table,wire,source,report=False,ipv4_only=False):
+    # /routing/route includes link and VPN route families, not just IP.
+    # A link-family interface-name destination is not an IPv4 prefix.
+    # First classify AFI; only reject a real competing data path, or an
+    # ambiguous/unrecognized route. Retain fail-closed behavior for /0.
+    local=[];dest=[];blocked=[];counts={}
+    target=ipaddress.IPv4Address(DEST)
+    own=ipaddress.IPv4Address(source)
+    v4_families={'ip','ip4','ipv4'}
+    non_v4_families={'ipv6','ip6','link','l2vpn','vpnv4','vpnv6','l2vpn-cisco','mip4','mip6','l2vpn-link','evpn'}
+    def count(k):counts[k]=counts.get(k,0)+1
+    def state(r):
+        return {'active':on(r.get('active')) or r.get('contribution')=='active',
+                'gateway_present':bool(r.get('gateway')),
+                'immediate_gateway_present':bool(r.get('immediate-gw')),
+                'nonforwarding':any(switch_set(r,k) for k in ('unreachable','blackhole','filtered','disabled','invalid')) or r.get('contribution') in ('unreachable','filtered')}
+    for r in lookup:
+        if r.get('routing-table')!=table:continue
+        dn=r.get('dst-address','');afi=r.get('afi','').lower()
+        try:n=ipaddress.ip_network(dn,strict=True)
+        except ValueError:n=None
+        if not ipv4_only and afi in non_v4_families:
+            # Native IPv4 and IPv6 prefix parsing is used only for
+            # consistency checks on ordinary IP-family rows.
+            if afi in ('ipv6','ip6','link') and n is not None and n.version==4:
+                blocked.append(dict(reason='AFI_CONTRADICTION',**state(r)));count('ambiguous');continue
+            count('non_ipv4_'+afi);continue
+        if not ipv4_only and afi not in v4_families and afi!='':
+            blocked.append(dict(reason='UNKNOWN_AFI',**state(r)));count('ambiguous');continue
+        if n is None:
+            # Older reduced projections may omit afi for the VRF/WG's
+            # directly named link entries; prove exact owned name only.
+            if not ipv4_only and afi=='' and dn in (wire,table):
+                count('owned_link_without_afi');continue
+            blocked.append(dict(reason='UNKNOWN_DESTINATION',**state(r)));count('ambiguous');continue
+        if n.version==6:
+            if ipv4_only or afi in v4_families:
+                blocked.append(dict(reason='AFI_CONTRADICTION',**state(r)));count('ambiguous')
+            else:count('non_ipv4_ip6')
+            continue
+        if n.prefixlen==32 and n.network_address==target:
+            dest.append(r);count('test_destination');continue
+        if n.prefixlen==32 and n.network_address==own:
+            local.append(r);count('profile_local');continue
+        if target not in n:
+            # A different prefix cannot carry the fixed numeric probe.
+            count('nonmatching_ipv4');continue
+        # A covering route could win if the temporary /32 disappeared.
+        # Only allow an explicitly nonforwarding route with no next hop,
+        # or a route whose configured AND immediate path is the owned WG.
+        # Never treat a foreign default/covering route as safe by distance.
+        st=state(r);gw=r.get('gateway','');ig=r.get('immediate-gw','')
+        if st['nonforwarding'] and gw in ('','blackhole','unreachable','prohibit') and ig in ('','unreachable','unknown'):
+            count('nonforwarding_cover');continue
+        if gw in (wire,wire+'@'+table) and ig in (wire,wire+'@'+table):
+            count('owned_cover');continue
+        blocked.append(dict(reason='UNSAFE_COVERING_IPV4',prefixlen=n.prefixlen,**st));count('unsafe_cover')
+    # Log bounded structural evidence, never customer destinations,
+    # addresses, route comments, peer keys or other gateway identities.
+    if report or blocked:
+        emit('SOURCE_TABLE_READBACK',{'view':'IPV4_CONFIG' if ipv4_only else 'RIB_ALL_FAMILIES','counts':counts,
+              'blocked':blocked[:8],'blocked_count':len(blocked)})
+    need(not blocked,'AUTO_SOURCE_TABLE_ROUTE_REVIEW')
+    need(len(dest)==1 and dest[0].get('gateway') in (wire,wire+'@'+table),'AUTO_SOURCE_DEST_SCOPE')
+    return local,dest
+
 def auto_source_scope(reader,items,anchor,peer,source,report=False):
     # No source argument is safe only inside this exact one-WG VRF,
     # with the expected preferred source (or default interface source),
@@ -599,20 +665,13 @@ def auto_source_scope(reader,items,anchor,peer,source,report=False):
     addrs=[r for r in rows(reader,ADDR,'address,interface,actual-interface,vrf,disabled,invalid')
            if r.get('vrf')==table or r.get('interface')==wire or r.get('actual-interface')==wire]
     need(len(addrs)==1 and addrs[0].get('address')==source+'/32' and addrs[0].get('interface')==wire and addrs[0].get('actual-interface')==wire and addrs[0].get('vrf')==table and not on(addrs[0].get('disabled')) and not on(addrs[0].get('invalid')),'AUTO_SOURCE_ADDRESS_SCOPE')
-    lookup=rows(reader,'/routing/route/','dst-address,routing-table,gateway,immediate-gw,active,local-address,connect,static,disabled,invalid,unreachable',['?routing-table='+table])
-    local=[];dest=[]
-    for r in lookup:
-        # ROS API projections can return an extra row; select the exact
-        # table explicitly as in route_state.
-        if r.get('routing-table')!=table:continue
-        destnet=r.get('dst-address','')
-        if destnet==DEST+'/32':dest.append(r)
-        elif destnet==source+'/32':local.append(r)
-        else:
-            # Ignore IPv6 topology: only IPv4 literal probes are issued.
-            try:need(ipaddress.ip_network(destnet).version==6,'AUTO_SOURCE_OTHER_IPV4_ROUTE')
-            except ValueError:raise ValueError('AUTO_SOURCE_OTHER_IPV4_ROUTE')
-    need(len(dest)==1 and dest[0].get('gateway') in (wire,wire+'@'+table),'AUTO_SOURCE_DEST_SCOPE')
+    lookup=rows(reader,'/routing/route/','afi,dst-address,routing-table,gateway,immediate-gw,active,local-address,connect,static,disabled,invalid,unreachable,blackhole,filtered,contribution',['?routing-table='+table])
+    local,dest=inspect_source_routes(lookup,table,wire,source,report=report)
+    # The IPv4-specific configuration menu is a second, independent view.
+    # Mixed-family RIB rows (including link routes) cannot hide a competing
+    # IPv4 route through a different gateway.
+    ip_lookup=rows(reader,ROUTE,'dst-address,routing-table,gateway,immediate-gw,active,local-address,connect,static,disabled,invalid,unreachable,blackhole,filtered,contribution',['?routing-table='+table])
+    inspect_source_routes(ip_lookup,table,wire,source,report=report,ipv4_only=True)
     settings=reader('/routing/settings/','policy-rules',[])
     policy=re.split(r'[,\s]+',settings[0].get('policy-rules','').strip()) if len(settings)==1 else []
     if report:emit('VRF_POLICY_READBACK',{'available':bool(policy and policy!=['']),'recognized':[x for x in policy if x in ('mangle','vrf-lookup','vrf-unreach','local','user','main')],'unrecognized_count':sum(x not in ('mangle','vrf-lookup','vrf-unreach','local','user','main') for x in policy)})
