@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""OPSS: one temporary IPv4 TCP443 forwarding canary, via IPIP inside the
+already authorized management WireGuard. No LAN device required. No customer
+routing edits, production relay, existing peer edits, IPv6 config or reboot.
+Root owns a private network namespace and bounded packet relay; unprivileged
+credential worker owns journaled router objects. Failure is REVIEW, not PASS.
+"""
+import base64, configparser, contextlib, fcntl, ipaddress as ip, json, os, pwd, re, secrets
+import select, shutil, socket, stat, struct, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+import source_wgcf_router_pilot81 as p
+import source_failover_cleanup_exact81 as exact
+import source_failover_router_stage81 as stage
+from source_manual_audit81 import code
+from r8125_disabled_stage import Journal, OID
+from source_wgcf_packet_lab81 import safe_profile, resolve4, run, PROFILE
+from source_failover_probe81 import v7, route_ok
+import port_config81
+
+HERE=Path(__file__).resolve().parent
+HOST='api.ipify.org'; PEER=p.PEER; LOCAL='10.253.246.1'; DEV='g-auto-v7'
+MARKER='RESULT=R81_OPSS_SYNTHETIC_IPV4_FORWARD_WARP_PASS'
+IPIP='/interface/ipip/'; MANGLE='/ip/firewall/mangle/'
+FILTER=p.FILTER; NAT=p.NAT; RAW='/ip/firewall/raw/'
+TABLE=p.TABLE; WG=p.WG; ADDR=p.ADDR; ROUTE=p.ROUTE; PEERS=p.PEERS
+MENUS=(FILTER,NAT,MANGLE,RAW)
+need=p.need
+def emit(k,d):
+    print('R81_DDOS_FORWARD_'+k+'='+json.dumps(d,sort_keys=True),flush=True)
+
+def net(x):return ip.IPv4Network(x,strict=False)
+def host(x):return str(ip.IPv4Address(x))
+def fieldrow(reader,path,a):
+    f=a['match']
+    if path in (WG,PEERS,ADDR,ROUTE,TABLE):
+        return p.nv_object(reader,a)
+    k='name' if path==IPIP else 'comment'
+    fields=','.join(dict.fromkeys([*f,'disabled','dynamic','invalid','running','packets',
+        *(MATCHERS if path in MENUS else ())]))
+    return exact.one(p.rows(reader,path,fields,['?'+k+'='+f[k]]),k,f[k])
+
+# Read all common selectors relevant to this narrow pilot, in addition to
+# every expected field. No hidden matching constraint is accepted.
+MATCHERS=('protocol','src-port','dst-port','connection-state','in-interface','out-interface',
+          'src-address','dst-address','src-address-list','dst-address-list','in-interface-list',
+          'out-interface-list','connection-mark','routing-mark','packet-mark','jump-target',
+          'hotspot','ipsec-policy','src-address-type','dst-address-type','connection-nat-state',
+          'tcp-flags','fragment','layer7-protocol','content','tls-host','connection-limit',
+          'limit','time','src-mac-address','new-routing-mark','to-addresses','to-ports')
+def objmatch(a,r):
+    if not r or not OID.fullmatch(r.get('.id','')) or (a.get('id') and a['id']!=r['.id']) or p.switch_set(r,'dynamic'):return False
+    for k,v in a['match'].items():
+        w=r.get(k)
+        if k=='protocol':ok=w in ({'4','ipencap'} if v=='4' else {v,'6'} if v=='tcp' else {v})
+        elif k in ('src-address','dst-address'):
+            try:ok=net(w)==net(v)
+            except (ValueError,TypeError):ok=False
+        elif k in ('allow-fast-path','fib','passthrough'):ok=(p.on(w) if v=='yes' else p.off(w))
+        elif k=='keepalive':ok=w in ('0,0','0s,0','00:00:00,0')
+        elif k=='connection-state':ok=set((w or '').split(','))==set(v.split(','))
+        elif k=='gateway':ok=w in (v,v.removesuffix('@main'))
+        else:ok=p.field_matches(k,w,v,a)
+        if not ok:return False
+    if a['path'] in MENUS:
+        for k in MATCHERS:
+            if k in a['match']:continue
+            w=r.get(k)
+            defaults=(None,'','none','0.0.0.0/0') if k in ('src-address','dst-address') else (None,'','none')
+            if w not in defaults:return False
+    return True
+
+def check(reader,a,enabled=True):
+    r=fieldrow(reader,a['path'],a)
+    if not objmatch(a,r):
+        emit('OBJECT_REVIEW',{'label':a['label'],'present':bool(r),'missing_fields':[k for k in a['match'] if not r or k not in r]})
+        raise ValueError('OBJECT_IDENTITY')
+    if enabled:need(not any(p.switch_set(r,k) for k in ('disabled','invalid')),'OBJECT_INACTIVE')
+    return r
+
+def plan(tag,public,server,address,endpoint,port,listen,source,router,mgmt,target):
+    w,t,i=tag+'w',tag+'t',tag+'i';dst=target+'/32';src=source+'/32';wan_src=str(ip.IPv4Interface(address).ip)
+    items=[]
+    def item(label,path,**f):
+        if path!=TABLE:f['comment']=tag+'-'+label
+        items.append(dict(label=label,path=path,match=f,id=None,attempted=False))
+    item('warp',WG,name=w,mtu='1280',vrf='main',**{'listen-port':str(listen),'public-key':public})
+    item('ipip',IPIP,name=i,mtu='1200',**{'local-address':PEER,'remote-address':LOCAL,'allow-fast-path':'no','keepalive':'0s,0'})
+    item('table',TABLE,name=t,fib='yes')
+    item('peer',PEERS,interface=w,**{'public-key':server,'allowed-address':dst,'endpoint-address':endpoint,'endpoint-port':str(port),'persistent-keepalive':'25s'})
+    # Reverse insertion order: each is inserted before the first static rule
+    # in its chain. Drops are initially installed before exact accepts.
+    item('drop-ipip-out',FILTER,chain='forward',action='drop',**{'out-interface':i})
+    item('drop-ipip-in',FILTER,chain='forward',action='drop',**{'in-interface':i})
+    item('drop-warp-out',FILTER,chain='forward',action='drop',**{'out-interface':w})
+    item('drop-warp-in',FILTER,chain='forward',action='drop',**{'in-interface':w})
+    item('return',FILTER,chain='forward',action='accept',protocol='tcp',**{'in-interface':w,'out-interface':i,'src-address':dst,'dst-address':src,'src-port':'443','connection-state':'established'})
+    item('send',FILTER,chain='forward',action='accept',protocol='tcp',**{'in-interface':i,'out-interface':w,'src-address':src,'dst-address':dst,'dst-port':'443'})
+    item('drop-test-input',FILTER,chain='input',action='drop',**{'in-interface':i})
+    item('drop-warp-input',FILTER,chain='input',action='drop',**{'in-interface':w})
+    # The exact outer source/destination cannot be spoofed into IPIP from
+    # another ingress even if a dynamic HotSpot input rule precedes us.
+    item('raw-spoof',RAW,chain='prerouting',action='drop',protocol='4',**{'in-interface':'!'+mgmt,'src-address':LOCAL+'/32','dst-address':PEER+'/32'})
+    item('drop-spoof',FILTER,chain='input',action='drop',protocol='4',**{'src-address':LOCAL+'/32','dst-address':PEER+'/32'})
+    item('allow-outer',FILTER,chain='input',action='accept',protocol='4',**{'in-interface':mgmt,'src-address':LOCAL+'/32','dst-address':PEER+'/32'})
+    item('output-fence',FILTER,chain='output',action='drop',**{'src-address':address,'dst-address':dst,'out-interface':'!'+w})
+    item('nat',NAT,chain='srcnat',action='src-nat',protocol='tcp',**{'src-address':src,'dst-address':dst,'dst-port':'443','out-interface':w,'to-addresses':wan_src})
+    # No dstnat on either test interface. Preserve all ordinary customer rules.
+    item('nat-in',NAT,chain='dstnat',action='accept',**{'in-interface':i})
+    item('nat-back',NAT,chain='dstnat',action='accept',**{'in-interface':w})
+    # Do not bypass reverse conntrack translation: NAT accept stops later
+    # destination NAT rules, not the existing connection's inverse srcnat.
+    item('mangle-in',MANGLE,chain='prerouting',action='accept',**{'in-interface':i})
+    item('mangle-back',MANGLE,chain='prerouting',action='accept',**{'in-interface':w})
+    item('mark',MANGLE,chain='prerouting',action='mark-routing',protocol='tcp',passthrough='no',**{'in-interface':i,'src-address':src,'dst-address':dst,'dst-port':'443','new-routing-mark':t})
+    item('warp-address',ADDR,address=address,network=wan_src,interface=w)
+    item('test-address',ADDR,address=router+'/32',network=source,interface=i)
+    item('route',ROUTE,**{'dst-address':dst,'gateway':w+'@main','routing-table':t})
+    return items
+
+def validate(j,binding):
+    need(j.get('schema')==3 and j.get('route_mode')=='FORWARDED_IPIP_V1' and j.get('peer')==PEER and j.get('binding')==binding,'JOURNAL_BINDING')
+    tag=j.get('tag','');need(re.fullmatch('g81fc[0-9a-f]{8}',tag),'TAG')
+    args=j.get('args',[]);need(len(args)==10,'JOURNAL_ARGS')
+    public,server,address,endpoint,port,listen,source,router,mgmt,target=args
+    need(all(len(base64.b64decode(k,validate=True))==32 for k in (public,server)),'JOURNAL_KEYS')
+    need(net(address).prefixlen==32 and not ip.IPv4Interface(address).ip.is_global,'JOURNAL_PROFILE')
+    need(ip.IPv4Address(endpoint).is_global and ip.IPv4Address(target).is_global and target!=endpoint,'JOURNAL_ENDPOINT')
+    need(type(port) is int and 0<port<65536 and type(listen) is int and 49152<=listen<65536,'JOURNAL_PORT')
+    need(net(source+'/30').subnet_of(net('198.18.0.0/15')) and ip.IPv4Address(router)==ip.IPv4Address(source)-1 and net(source+'/30')==net(router+'/30'),'JOURNAL_TEST_SOURCE')
+    need(isinstance(mgmt,str) and re.fullmatch('[A-Za-z0-9_.:-]{1,128}',mgmt),'JOURNAL_MGMT')
+    baseline=j.get('foreign_order')
+    need(isinstance(baseline,dict) and set(baseline)==set(MENUS),'JOURNAL_ORDER')
+    for ids in baseline.values():need(isinstance(ids,list) and len(ids)<=8192 and all(isinstance(x,str) and OID.fullmatch(x) for x in ids) and len(ids)==len(set(ids)),'JOURNAL_ORDER_IDS')
+    wanted=plan(tag,*args);items=j.get('items',[])
+    need(len(items)==len(wanted),'JOURNAL_SHAPE')
+    for a,b in zip(items,wanted):
+        need(all(a.get(k)==b[k] for k in ('label','path','match')) and type(a.get('attempted')) is bool and (a.get('id') is None or OID.fullmatch(a['id'])),'JOURNAL_ITEM')
+    return items
+
+FIELDS='chain,action,jump-target,disabled,dynamic,invalid,in-interface,out-interface,src-address,dst-address,protocol,src-port,dst-port,to-addresses,to-ports,comment,packets,hotspot'
+def rules(reader,path):
+    rs=p.rows(reader,path,FIELDS,['=all='])
+    ids=[r.get('.id') for r in rs if not p.switch_set(r,'dynamic')]
+    need(all(OID.fullmatch(x or '') for x in ids) and len(set(ids))==len(ids),'RULE_IDS')
+    return rs
+def foreign(reader,items):
+    return {m:[r['.id'] for r in rules(reader,m) if not p.switch_set(r,'dynamic') and r['.id'] not in {a['id'] for a in items if a['path']==m}] for m in MENUS}
+def dynamic_safe(rs,row,chain,items,hotspot_safe=False):
+    a=row.get('action')
+    if a=='passthrough':return True
+    if hotspot_safe and row.get('hotspot') in ('from-client','to-client'):
+        return True
+    if chain=='forward':return p.nv_dynamic_forward_proof(rs,row)[0]
+    if chain=='input':
+        if a in ('drop','reject'):return True
+        if a=='jump':return p.nv_nonaccepting_jump(rs,row.get('jump-target'))[0]
+        return False
+    if chain=='srcnat':
+        # Matching dynamic masquerade selects sole owned WARP IPv4 address.
+        return p.nv_dynamic_nat_proof(row,items['nat']['match'],'SOLE_SOURCE')[0]
+    # Dynamic dstnat/mangle can change a test packet before the fences.
+    return False
+
+def order(reader,items,baseline,source_proven):
+    by={a['label']:a for a in items}
+    devs={by['warp']['match']['name'],by['ipip']['match']['name'],by['allow-outer']['match']['in-interface']}
+    hs=p.rows(reader,'/ip/hotspot/','interface,disabled')
+    hp={r.get('interface') for r in hs if not p.switch_set(r,'disabled')}
+    bp=p.rows(reader,'/interface/bridge/port/','interface,bridge,disabled')
+    hotspot_safe=not (devs&hp) and not any(r.get('interface') in devs and r.get('bridge') in hp and not p.switch_set(r,'disabled') for r in bp)
+    need(foreign(reader,items)==baseline,'FOREIGN_STATIC_ORDER_DRIFT')
+    for menu in MENUS:
+        rs=rules(reader,menu)
+        for chain in {a['match']['chain'] for a in items if a['path']==menu}:
+            owned=[a for a in reversed(items) if a['path']==menu and a['match']['chain']==chain]
+            expected=[a['id'] for a in owned]
+            live=[]
+            for r in rs:
+                if r.get('chain')!=chain or p.switch_set(r,'disabled'):continue
+                if p.switch_set(r,'dynamic'):
+                    if chain=='srcnat' and not source_proven:
+                        # Before addresses, no traffic is possible; verify
+                        # again after the sole source address exists.
+                        safe=p.nv_dynamic_nat_proof(r,by['nat']['match'],'PLAN_ONLY')[0]
+                    else:safe=dynamic_safe(rs,r,chain,by,hotspot_safe)
+                    if safe:continue
+                live.append(r['.id'])
+            if live[:len(expected)]!=expected:
+                emit('ORDER_REVIEW',{'menu':menu,'chain':chain,'expected_owned':len(expected),'leading_owned':sum(x in expected for x in live[:len(expected)])})
+                raise ValueError('GUARD_ORDER')
+    return True
+
+def select_check(reader,base_journal,target,source,router,profile,endpoint,mgmt):
+    from durable_router_stage import Store
+    j=Store(base_journal.path.parent).load()
+    need(j and not j.get('pending'),'BASE_JOURNAL_PENDING')
+    pi=stage.prefix_items(7,j);stage.port_items(j)
+    dst=ip.IPv4Address(target)
+    for a in pi:
+        if a['kind']=='ROUTE':
+            n=net(a['fields']['dst-address'])
+            need(not n.prefixlen or dst not in n,'GENIUS_PREFIX_OVERLAP')
+    need(443 not in port_config81.PORTS,'GENIUS_PORT_OVERLAP')
+    # Check all configured network/address collisions before creating any
+    # connected route or assigning the WARP profile address.
+    addrs=p.rows(reader,ADDR,'address,interface,actual-interface,disabled')
+    routes=p.rows(reader,ROUTE,'dst-address,routing-table,active,disabled,immediate-gw,gateway')
+    for x in (source,router,str(ip.IPv4Interface(profile).ip)):
+        a=ip.IPv4Address(x)
+        need(p.nondefault_covering(addrs,a,'address')==(0,0) and p.nondefault_covering(routes,a,'dst-address')==(0,0),'TEST_SOURCE_COLLISION')
+    need(not any(r.get('local-address')==PEER or r.get('remote-address')==LOCAL for r in p.rows(reader,IPIP,'name,local-address,remote-address')),'IPIP_PAIR_COLLISION')
+    need(not any(not p.switch_set(r,'disabled') for r in rules(reader,RAW)),'RAW_POLICY_REVIEW')
+    need(not any(r.get('action')=='fasttrack-connection' and not p.switch_set(r,'disabled') for r in rules(reader,FILTER)),'FASTTRACK_REVIEW')
+    # Existing active routing rules could defeat the exact synthetic mark.
+    need(not any(not p.switch_set(r,'disabled') and not p.switch_set(r,'dynamic') for r in p.rows(reader,p.RULE,'disabled,dynamic')),'ROUTING_RULE_REVIEW')
+    # Check actual management interface for outer traffic, not hardcoded name.
+    outer=p.best_route(routes,LOCAL)
+    need(len(outer)==1 and outer[0].get('immediate-gw','').rsplit('%',1)[-1] in (mgmt,LOCAL) and (mgmt in outer[0].get('gateway','') or mgmt in outer[0].get('immediate-gw','')),'MANAGEMENT_ROUTE_REVIEW')
+    need(p.best_route(routes,endpoint) and p.best_route(routes,target),'MAIN_ROUTE_REVIEW')
+    return [p.best_route(routes,x) for x in (LOCAL,target,endpoint)]
+
+def cleanup(j,journal,binding,reader,call):
+    items=validate(j,binding);by={a['label']:a for a in items};removed=0
+    # Stop both paths first, leaving all fences in place. After an uncertain
+    # API reply this is repeated using the exact journal on reconnect.
+    for label in ('ipip','warp'):
+        a=by[label]
+        if not a['attempted']:continue
+        r=fieldrow(reader,a['path'],a)
+        if r is None:continue
+        need(objmatch(a,r),'CLEANUP_INTERFACE_IDENTITY')
+        if not p.on(r.get('disabled')):
+            call(p.cmd(a['path'],'set',{'.id':r['.id'],'disabled':'yes'}))
+        need(p.on(check(reader,a,False).get('disabled')),'CLEANUP_DISABLE')
+    # Verify all attempted resources before deleting. Do not delete any
+    # named interface or table with unexpected foreign dependencies.
+    for a in items:
+        if a['attempted']:
+            r=fieldrow(reader,a['path'],a)
+            need(r is None or objmatch(a,r),'CLEANUP_OWNERSHIP')
+    for a in reversed(items):
+        if not a['attempted']:continue
+        r=fieldrow(reader,a['path'],a)
+        if r:
+            need(objmatch(a,r),'CLEANUP_DRIFT')
+            if a['path'] in (WG,IPIP):
+                name=a['match']['name']
+                for path,fs in ((ADDR,'interface,actual-interface'),(PEERS,'interface'),('/interface/bridge/port/','interface'),('/interface/list/member/','interface,dynamic'),(FILTER,'in-interface,out-interface'),(NAT,'in-interface,out-interface'),(MANGLE,'in-interface,out-interface'),(RAW,'in-interface,out-interface')):
+                    for row in p.rows(reader,path,fs):
+                        relevant=any(v.lstrip('!')==name for k,v in row.items() if k in ('interface','actual-interface','in-interface','out-interface'))
+                        need(not relevant or (path=='/interface/list/member/' and p.switch_set(row,'dynamic')),'CLEANUP_FOREIGN_REFERENCE')
+                need(not any(name in r.get(k,'') for r in p.rows(reader,ROUTE,'gateway,immediate-gw') for k in ('gateway','immediate-gw')),'CLEANUP_ROUTE_REFERENCE')
+            if a['path']==WG:
+                need(p.orphan_wg_proven({'items':[{'attempted':True}]+[{'attempted':False}]*4},a,dict(r,disabled='true'),reader),'CLEANUP_WG_DEPENDENCIES')
+            if a['path']==TABLE:
+                name=a['match']['name']
+                need(not any(x.get('routing-table')==name for x in p.rows(reader,ROUTE,'routing-table')),'CLEANUP_TABLE_REFERENCE')
+                need(not any(x.get(k)==name for x in p.rows(reader,MANGLE,'routing-mark,new-routing-mark') for k in ('routing-mark','new-routing-mark')),'CLEANUP_TABLE_MARK')
+            call(p.cmd(a['path'],'remove',{'.id':r['.id']}))
+            need(fieldrow(reader,a['path'],a) is None,'CLEANUP_READBACK')
+            removed+=1
+        a['attempted']=False;journal.save(j)
+    need(not any(fieldrow(reader,a['path'],a) for a in items),'CLEANUP_REMAINING')
+    same=foreign(reader,items)==j['foreign_order']
+    journal.path.unlink()
+    emit('CLEANUP',{'removed':removed,'remaining':0,'foreign_static_order_unchanged':same,'router':'OPSS'})
+    need(same,'FOREIGN_ORDER_CHANGED')
+
+def rpc(sock,mode):
+    sock.sendall((mode+'\n').encode())
+    f=sock.makefile('rb');data=f.readline(1025);f.close()
+    need(len(data)<=1024 and data.endswith(b'\n'),'RELAY_REPLY')
+    d=json.loads(data);need(d.get('mode')==mode and type(d.get('sent')) is int and type(d.get('received')) is int,'RELAY_SCHEMA')
+    return d
+
+def job(version,peer,binding,base_journal,reader,call):
+    need(version==7 and peer==PEER,'PEER_SCOPE')
+    journal=Journal(base_journal.path.with_name('r81-warp-router-pilot.json'))
+    old=journal.load()
+    if old:
+        cleanup(old,journal,binding,reader,call)
+        emit('RECOVERY_ONLY',True);return False
+    cfg=configparser.ConfigParser(interpolation=None,strict=True)
+    cfg.read(Path(os.environ['CREDENTIALS_DIRECTORY'])/'warp-profile')
+    address=str(ip.IPv4Interface(cfg['Interface']['Address'].split(',')[0].strip()))
+    private=cfg['Interface']['PrivateKey'];public=p.pub(private);server=cfg['Peer']['PublicKey']
+    data=json.loads((HERE/'canary.json').read_text());target=data['target'];endpoint=data['endpoint'];source=data['source'];router=data['router']
+    need(443 not in data['genius_ports'],'GENIUS_PORT_OVERLAP')
+    port=int(cfg['Peer']['Endpoint'].rsplit(':',1)[1])
+    p.topology(reader,endpoint)
+    ar=[r for r in p.rows(reader,ADDR,'address,interface,actual-interface,disabled') if r.get('address')==PEER+'/32' and not p.switch_set(r,'disabled')]
+    need(len(ar)==1 and ar[0].get('interface')==ar[0].get('actual-interface'),'MANAGEMENT_ADDRESS')
+    mgmt=ar[0]['interface']
+    need(any(r.get('name')==mgmt and not p.switch_set(r,'disabled') and p.on(r.get('running')) and r.get('type')=='wg' for r in p.rows(reader,'/interface/','name,type,running,disabled')),'MANAGEMENT_IFACE')
+    baseline_paths=select_check(reader,base_journal,target,source,router,address,endpoint,mgmt)
+    wg=p.rows(reader,WG,'name,public-key,listen-port')
+    need(not any(r.get('public-key')==public for r in wg),'WARP_PROFILE_ACTIVE')
+    used={r.get('listen-port') for r in wg};listen=next(n for n in range(49152+secrets.randbelow(12000),65536) if str(n) not in used)
+    tag='g81fc'+secrets.token_hex(4);args=[public,server,address,endpoint,port,listen,source,router,mgmt,target]
+    items=plan(tag,*args);by={a['label']:a for a in items};baseline=foreign(reader,items)
+    need(not any(fieldrow(reader,a['path'],a) for a in items),'OBJECT_COLLISION')
+    j={'schema':3,'route_mode':'FORWARDED_IPIP_V1','peer':peer,'binding':binding,'tag':tag,'args':args,'items':items,'foreign_order':baseline}
+    validate(j,binding);journal.save(j)
+    emit('PLAN',{'router':'OPSS','resources':len(items),'ipv4_only':True,'source_isolated':True,'genius_port_overlap':False,'customer_forwarding':False})
+    interrupted=False;result=False;step='ADD'
+    try:
+        for a in items:
+            step='ADD_'+a['label'];f=dict(a['match'])
+            if a['path']==WG:
+                del f['public-key'];f.update({'private-key':private,'disabled':'yes'})
+            if a['path']==IPIP:f['disabled']='yes'
+            if a['path'] in MENUS:
+                first=next((r for r in rules(reader,a['path']) if r.get('chain')==f['chain'] and not p.switch_set(r,'dynamic')),None)
+                if first:f['place-before']=first['.id']
+            if a['label']=='warp-address':order(reader,items,baseline,False)
+            a['attempted']=True;journal.save(j)
+            rows=call(p.cmd(a['path'],'add',f))
+            ret=[r.get('ret') for r in rows if OID.fullmatch(r.get('ret',''))]
+            if len(ret)==1:a['id']=ret[0];journal.save(j)
+            r=check(reader,a,False);a['id']=r['.id'];journal.save(j)
+            if a['path'] in (WG,IPIP):need(p.on(r.get('disabled')),'INTERFACE_NOT_DISABLED')
+        step='VERIFY_FENCES'
+        w=by['warp']['match']['name'];i=by['ipip']['match']['name'];t=by['table']['match']['name']
+        ar=[r for r in p.rows(reader,ADDR,'address,interface,actual-interface') if r.get('interface')==w or r.get('actual-interface')==w]
+        need(len(ar)==1 and ar[0].get('address')==address,'WARP_SOLE_SOURCE')
+        order(reader,items,baseline,True)
+        for path,fields in (('/interface/bridge/port/','interface'),('/interface/list/member/','interface,dynamic')):
+            need(not any(r.get('interface') in (w,i) and not (path.endswith('/member/') and p.switch_set(r,'dynamic')) for r in p.rows(reader,path,fields)),'TEST_INTERFACE_MEMBERSHIP')
+        for label in ('warp','ipip'):
+            a=by[label];call(p.cmd(a['path'],'set',{'.id':a['id'],'disabled':'no'}));check(reader,a)
+        step='HANDSHAKE'
+        for _ in range(20):
+            q=check(reader,by['peer'])
+            if p.fresh_peer(q,endpoint,port):break
+            time.sleep(2)
+        else:raise ValueError('HANDSHAKE_TIMEOUT')
+        def guard():
+            need(not any(r.get('action')=='fasttrack-connection' and not p.switch_set(r,'disabled') for r in rules(reader,FILTER)),'FASTTRACK_DRIFT')
+            need(not any(not p.switch_set(r,'disabled') and r.get('.id')!=by['raw-spoof']['id'] for r in rules(reader,RAW)),'RAW_DRIFT')
+            order(reader,items,baseline,True)
+            for a in items:check(reader,a)
+            route=check(reader,by['route'])
+            need(p.on(route.get('active')) and route.get('immediate-gw') in (w,w+'@main',target+'%'+w),'WARP_ROUTE_INACTIVE')
+            rs=p.rows(reader,ROUTE,'dst-address,routing-table,active,disabled,immediate-gw,gateway')
+            need([p.best_route(rs,x) for x in (LOCAL,target,endpoint)]==baseline_paths,'MAIN_PATH_DRIFT')
+            src_routes=p.best_route(rs,source)
+            need(len(src_routes)==1 and src_routes[0].get('dst-address')==source+'/32' and i in src_routes[0].get('immediate-gw',''),'IPIP_RETURN_ROUTE')
+        def measure():
+            q=check(reader,by['peer'])
+            return [p.counter(q,'rx'),p.counter(q,'tx'),int(check(reader,by['send']).get('packets','0')),int(check(reader,by['return']).get('packets','0'))]
+        step='FORWARDED_TLS';guard();before=measure()
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+            s.settimeout(45);s.connect(str(HERE/'relay.sock'))
+            result=rpc(s,'UP')
+        after=measure();guard()
+        delta=[y-x for x,y in zip(before,after)]
+        emit('PACKET_READBACK',{'tls_public_ipv4':result.get('tls') is True,'synthetic_sent':result['sent'],'synthetic_return':result['received'],'warp_rx_delta':delta[0],'warp_tx_delta':delta[1],'forward_send_packets':delta[2],'forward_return_packets':delta[3]})
+        need(result.get('tls') is True and result['sent']>0 and result['received']>0 and all(d>0 for d in delta),'FORWARDED_TLS_UNPROVEN')
+        result=True
+    except (TimeoutError,ConnectionError,OSError):
+        interrupted=True;emit('STAGE_REVIEW',{'stage':step,'reason':'CONNECTION_INTERRUPTED'});raise
+    except Exception as e:
+        emit('STAGE_REVIEW',{'stage':step,'reason':code(e)});result=False
+    finally:
+        if not interrupted:cleanup(j,journal,binding,reader,call)
+    return result is True
+
+# Minimal, bounded IPv4/TCP relay. No host route, firewall, peer or forwarding
+# setting is changed. WireGuard authenticates the exact IPIP outer peers.
+def ipv4_packet(buf):
+    if len(buf)<20 or buf[0]!=0x45:return None
+    n=int.from_bytes(buf[2:4],'big')
+    if n<20 or n!=len(buf) or int.from_bytes(buf[6:8],'big')&0x3fff:return None
+    return (str(ip.IPv4Address(buf[12:16])),str(ip.IPv4Address(buf[16:20])),buf[9],buf[20:])
+def tcp_scope(buf,source,target,reply,ports):
+    pkt=ipv4_packet(buf)
+    if not pkt:return False
+    a,b,proto,t=pkt
+    if proto!=6 or len(t)<20 or (t[12]>>4)<5 or (t[12]>>4)*4>len(t):return False
+    sport,dport=struct.unpack('!HH',t[:4])
+    if reply:return (a,b,sport)==(target,source,443) and dport in ports
+    if (a,b,dport)!=(source,target,443) or sport<1024:return False
+    if sport not in ports:
+        if len(ports)>=4 or not(t[13]&2) or t[13]&16:return False
+        ports.add(sport)
+    return True
+
+def tun_create(ns,source,target):
+    run('ip','netns','add',ns)
+    try:
+        with open('/proc/self/ns/net','rb') as original,open('/run/netns/'+ns,'rb') as other:
+            os.setns(other.fileno(),os.CLONE_NEWNET)
+            fd=None
+            try:
+                fd=os.open('/dev/net/tun',os.O_RDWR|os.O_NONBLOCK|os.O_CLOEXEC)
+                fcntl.ioctl(fd,0x400454ca,struct.pack('16sH22x',b'g81test',0x0001|0x1000))
+            finally:os.setns(original.fileno(),os.CLONE_NEWNET)
+        run('ip','-n',ns,'-4','addr','add',source+'/32','dev','g81test')
+        run('ip','-n',ns,'link','set','g81test','mtu','1200','up')
+        run('ip','-n',ns,'-4','route','add',target+'/32','dev','g81test','src',source)
+        need({r['ifname'] for r in json.loads(run('ip','-n',ns,'-j','link','show'))}=={'lo','g81test'},'NAMESPACE_SCOPE')
+        return fd
+    except BaseException:
+        if 'fd' in locals() and fd is not None:os.close(fd)
+        run('ip','netns','del',ns);raise
+
+def relay(ns,fd,tx,rx,source,target):
+    ports=set();sent=received=0
+    args=['ip','netns','exec',ns,'curl','-4','-fsS','--noproxy','*','--proto','=https','--connect-timeout','8','--max-time','18','--max-filesize','128','--resolve',f'{HOST}:443:{target}',f'https://{HOST}/']
+    with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as child:
+        try:
+            end=time.monotonic()+22
+            while child.poll() is None and time.monotonic()<end:
+                ready,_,_=select.select([fd,rx],[],[],.1)
+                for f in ready:
+                    if f==fd:
+                        data=os.read(fd,2048)
+                        if tcp_scope(data,source,target,False,ports):
+                            need(sent<256,'PACKET_LIMIT');tx.send(data);sent+=1
+                    else:
+                        data,addr=rx.recvfrom(65535)
+                        if len(addr)<3 or addr[2]!=socket.PACKET_HOST:continue
+                        outer=ipv4_packet(data)
+                        if outer and outer[:3]==(PEER,LOCAL,4) and tcp_scope(outer[3],source,target,True,ports):
+                            need(received<256,'PACKET_LIMIT');os.write(fd,outer[3]);received+=1
+            if child.poll() is None:child.kill()
+            body=child.communicate(timeout=2)[0]
+            tls=False
+            if child.returncode==0:
+                try:tls=ip.IPv4Address(body.decode().strip()).is_global
+                except (ValueError,UnicodeError):pass
+            return dict(mode='UP',sent=sent,received=received,tls=tls)
+        finally:
+            if child.poll() is None:child.kill();child.wait()
+
+def worker():
+    exact.TARGETS[7]=('OPSS',PEER,'unused');exact.exchange=p.exchange;exact.retry_lock=p.pilot_lock
+    need(exact.run_v7(job),'FORWARD_CANARY_REVIEW')
+    print(MARKER,flush=True)
+
+def root():
+    need(os.geteuid()==0 and hasattr(os,'setns') and Path('/dev/net/tun').exists(),'HOST_TUN_CAPABILITY')
+    cfg=safe_profile();endpoint=resolve4(cfg['Peer']['Endpoint'].rsplit(':',1)[0].strip('[]'))
+    target=resolve4(HOST);need(target!=endpoint,'TARGET_ENDPOINT_OVERLAP')
+    ports=port_config81.current_ports();need(443 not in ports,'GENIUS_PORT_OVERLAP')
+    need(any(r[1:4]==('OPSS',PEER,DEV) and r[4] is not None and r[4]<180 for r in v7()) and route_ok(7,PEER,DEV),'OPSS_NOT_READY')
+    base=ip.IPv4Address(int(ip.IPv4Address('198.18.0.0'))+4*secrets.randbelow(32768));router=str(base+1);source=str(base+2)
+    ns='g81fc-'+secrets.token_hex(4)
+    with p.profile_lock(), tempfile.TemporaryDirectory(prefix='g81fc-',dir='/run') as tmp, socket.socket(socket.AF_INET,socket.SOCK_RAW,4) as tx, socket.socket(socket.AF_PACKET,socket.SOCK_DGRAM,0) as rx:
+        p.check_profile_journals()
+        tx.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,DEV.encode()+b'\0');tx.bind((LOCAL,0));tx.connect((PEER,0))
+        rx.setblocking(False)
+        d=Path(tmp);d.chmod(0o755)
+        for f in HERE.glob('*.py'):shutil.copyfile(f,d/f.name);(d/f.name).chmod(0o644)
+        (d/'canary.json').write_text(json.dumps(dict(endpoint=endpoint,target=target,source=source,router=router,genius_ports=list(ports))));(d/'canary.json').chmod(0o644)
+        fd=tun_create(ns,source,target);relay_ok=[]
+        try:
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as srv:
+                srv.bind(str(d/'relay.sock'));u=pwd.getpwnam('geniusautovpn5');os.chown(d/'relay.sock',0,u.pw_gid);os.chmod(d/'relay.sock',0o660);srv.listen(1);srv.settimeout(1)
+                stop=threading.Event()
+                def serve():
+                    try:
+                        while not stop.is_set():
+                            try:c,_=srv.accept();break
+                            except TimeoutError:continue
+                        else:return
+                        with c:
+                            c.settimeout(5);pid,uid,gid=struct.unpack('3i',c.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+                            with c.makefile('rb') as request:
+                                mode=request.readline(16)
+                            need(uid==u.pw_uid and mode==b'UP\n','RELAY_CALLER')
+                            need(route_ok(7,PEER,DEV),'MANAGEMENT_ROUTE_DRIFT')
+                            rx.bind((DEV,0x0800));result=relay(ns,fd,tx,rx,source,target)
+                            relay_ok.append(result.get('tls') is True);c.sendall((json.dumps(result)+'\n').encode())
+                    except Exception as e:emit('HOST_RELAY_REVIEW',code(e))
+                thread=threading.Thread(target=serve,daemon=True);thread.start()
+                args=['systemd-run','--quiet','--wait','--pipe','--collect','--property=User=geniusautovpn5','--property=Group=geniusautovpn5','--property=NoNewPrivileges=yes','--property=ProtectSystem=strict','--property=ProtectHome=yes','--property=PrivateTmp=yes','--property=ReadWritePaths=/var/lib/genius-auto-vpn-r18','--property=LoadCredential=monitor-key:/etc/genius-auto-vpn-r18/monitor.key','--property=LoadCredential=warp-profile:'+str(PROFILE),'--property=RuntimeMaxSec=1200s','/usr/bin/python3','-B',str(d/Path(__file__).name),'--worker']
+                try:
+                    passed=False
+                    with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1) as proc:
+                        for line in proc.stdout:
+                            line=line.rstrip('\r\n')
+                            if line.startswith(('R81_DDOS_FORWARD_','R81_WARP_ROUTER_LOCK_','R81_WARP_ROUTER_PROFILE_','R81_EXACT_CLEANUP_API_CONNECTED=')):print(line,flush=True)
+                            passed|=line==MARKER
+                        need(proc.wait(timeout=15)==0 and passed and relay_ok==[True],'CANARY_REVIEW')
+                finally:stop.set();thread.join(timeout=25)
+                need(not thread.is_alive(),'RELAY_STILL_RUNNING')
+        finally:
+            os.close(fd);run('ip','netns','del',ns)
+            emit('HOST_CLEANUP',{'namespace_removed':True,'production_routes_edited':False,'production_firewall_edited':False})
+    print(MARKER,flush=True)
+
+if __name__=='__main__':
+    os.umask(0o077)
+    try:
+        if sys.argv[1:]==['--worker']:worker()
+        else:need(not sys.argv[1:],'ARGUMENTS');root()
+    except Exception as e:emit('REVIEW',code(e));sys.exit(1)
+    finally:
+        if '--worker' not in sys.argv:print('CUSTOMER_ROUTING_WRITES=0; VPS_FIREWALL_WRITES=0; VPN_SERVICE_RESTARTS=0; IPV6_CONFIGURATION_WRITES=0; NEW_WARP_REGISTRATIONS=0; PRODUCTION_DDOS_ACTIVATION=NO',flush=True)
