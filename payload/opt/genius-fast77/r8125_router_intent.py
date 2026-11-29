@@ -14,6 +14,7 @@ from port_config81 import current_ports
 
 WG='genius-auto-vpn-r16'
 PPP='genius-l2tp-r70'
+BRIDGE_INFERENCE_ABI=1
 
 def need(ok,code):
     if not ok:raise ValueError(code)
@@ -83,7 +84,7 @@ def foreign_exclusions(routes,owned,addresses):
         if n.prefixlen:nets.append(n)
     return tuple(str(x) for x in ip.collapse_addresses(nets))
 
-def scopes_v7(rows,topo,scope,diagnostics=None):
+def scopes_v7(rows,topo,scope,diagnostics=None,*,allow_inferred=False):
     legacy=scope=={'list':'LAN'}
     # A pre-R67 LAN interface list can legitimately contain many physical
     # ports, unlike an inferred R67 scope (which is limited to eight L3
@@ -104,7 +105,7 @@ def scopes_v7(rows,topo,scope,diagnostics=None):
                         'actual_interface_address_mappings':0,
                         'skipped_down_interfaces':0,'skipped_loopback_interfaces':0,
                         'skipped_foreign_wireguard_interfaces':0,
-                        'orphan_topology_references':0})
+                        'orphan_topology_references':0,'inferred_bridge_masters':0})
     def orphan(ref):
         return complete and isinstance(ref,str) and bool(re.fullmatch(r'\*[0-9A-Fa-f]+',ref)) and resolve_ref(ref,ifaces,ids) is None
     def list_refs(label):
@@ -206,6 +207,28 @@ def scopes_v7(rows,topo,scope,diagnostics=None):
         need(dev is not None and master is not None and dev not in bridge,'V7_BRIDGE_REFERENCE_REVIEW')
         bridge[dev]=master
     wan|={b for n,b in bridge.items() if n in wan}
+    # A legacy LAN list can contain every physical L2 port but omit its
+    # master. Resolve that omission ONLY when the complete, identity-read
+    # topology proves a pure LAN bridge and a real static L3 source there.
+    # Do not edit RouterOS interface lists or infer any explicit scope.
+    if legacy:
+        original=set(interfaces)
+        inferred={bridge[n] for n in original if n in bridge
+                  and not allnets.get(n) and bridge[n] not in original}
+        for master in sorted(inferred):
+            children={n for n,b in bridge.items() if b==master}
+            need(allow_inferred and complete and 'R8125_LIST' in topo and 'R8125_ADDR' in topo
+                 and not diagnostics['orphan_topology_references']
+                 and children and children<=original
+                 and master not in bridge and master not in wan and master!=WG
+                 and ifaces[master].get('type')=='bridge' and enabled(ifaces[master])
+                 and ifaces[master].get('running')=='true' and staticnets.get(master)
+                 and all(n!=WG and n not in wan and not allnets.get(n)
+                         and ifaces[n].get('type') in ('ether','wlan','wifi','vlan','bonding')
+                         and enabled(ifaces[n]) for n in children),
+                 'V7_UNPROVEN_BRIDGE_MASTER')
+        interfaces=sorted(original|inferred)
+        diagnostics['inferred_bridge_masters']=len(inferred)
     result=[];l2=[]
     for dev in interfaces:
         r=ifaces[dev]
