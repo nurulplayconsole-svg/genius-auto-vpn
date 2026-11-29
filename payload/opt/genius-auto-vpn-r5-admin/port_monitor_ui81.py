@@ -16,8 +16,8 @@ def load():
         if d['enabled'] is not None and type(d['enabled']) is not bool:raise ValueError('MARKER')
         if set(d['versions'])!={'6','7'}:raise ValueError('VERSIONS')
         for v in d['versions'].values():
-            for k in ('ready','out_bps','back_bps'):
-                if v[k] is not None and not integer(v[k]):raise ValueError('COUNT')
+            for k in ('ready','out_bps','back_bps','counter_updated'):
+                if v.get(k) is not None and not integer(v[k]):raise ValueError('COUNT')
             if v['ready'] is not None and v['ready']>150:raise ValueError('READY')
             f=v['flows']
             if f is not None:
@@ -43,6 +43,20 @@ def sumflows(v):return sum(sum(x.values()) for x in v['flows'].values()) if v.ge
 def cell(text):return '<td class="num">'+html.escape(str(text))+'</td>'
 def badge(text,style='neutral'):
     return '<span class="badge '+style+'">'+html.escape(text)+'</span>'
+def speed_snapshot(d):
+    """Never describe an old counter or a reset as a current rate."""
+    versions=[d.get('versions',{}).get(v,{}) for v in ('6','7')]
+    now=time.time()
+    stamps=[v.get('counter_updated') for v in versions]
+    fresh=all(integer(t) and 0<=now-t<=4 for t in stamps)
+    up=total(*[v.get('out_bps') for v in versions]) if fresh else None
+    down=total(*[v.get('back_bps') for v in versions]) if fresh else None
+    def volume(key):
+        return traffic(total(*[(v.get('counters') or {}).get(key,{}).get('bytes') for v in versions])) if fresh else '—'
+    live=up is not None and down is not None
+    status=('Live · '+time.strftime('%H:%M:%S',time.gmtime(min(stamps)))+' UTC') if live else 'Waiting for live speed sample'
+    return {'up':ui.fps(up),'down':ui.fps(down),'outbytes':volume('OUT'),'backbytes':volume('BACK'),'status':status,'live':live}
+
 def page(d):
     v6=d['versions'].get('6',{});v7=d['versions'].get('7',{})
     flows6=sumflows(v6);flows7=sumflows(v7)
@@ -50,11 +64,12 @@ def page(d):
     full=d.get('updated') is not None and all(v.get('flows') is not None and v.get('counters') is not None for v in (v6,v7))
     state='Enabled' if d.get('enabled') is True else 'Disabled' if d.get('enabled') is False else 'Unknown'
     b='<div class="tiles metrics">'+ui.metric('CONFIGURED PORTS','port-count',str(len(PORTS)),'IPv4 · TCP + UDP')+ui.metric('READY ROUTER LEASES','port-ready',fmt(ready),'v6 + v7 · host gate')+ui.metric('TRACKED CONNECTIONS','port-flows',fmt(total(flows6,flows7)),'Port-policy marks only')+ui.metric('PORT POLICY','port-enabled',state,'Read-only monitoring')+'</div>'
-    b+='<section><h3>Port-policy traffic</h3><p>Live samples of the existing forwarding counters. Upload = router to internet; download = replies to router.</p><div class="tiles metrics">'
-    b+=ui.metric('UPLOAD SPEED','port-up',ui.fps(total(v6.get('out_bps'),v7.get('out_bps'))),'10-second sampling','upload')
-    b+=ui.metric('DOWNLOAD SPEED','port-down',ui.fps(total(v6.get('back_bps'),v7.get('back_bps'))),'10-second sampling','download')
+    sp=speed_snapshot(d)
+    b+='<section><div class="section-head"><div><h3>Port-policy traffic</h3><p>Live samples of the existing forwarding counters. Upload = router to internet; download = replies to router.</p></div><span id="port-speed-live" class="badge '+('good' if sp['live'] else 'neutral')+'">'+html.escape(sp['status'])+'</span></div><div class="tiles metrics">' 
+    b+=ui.metric('UPLOAD SPEED','port-up',sp['up'],'1-second sampling','upload')
+    b+=ui.metric('DOWNLOAD SPEED','port-down',sp['down'],'1-second sampling','download')
     for key,label,ident in (('OUT','UPLOAD BYTES','port-outbytes'),('BACK','DOWNLOAD BYTES','port-backbytes')):
-        b+=ui.metric(label,ident,traffic(total(*[(x.get('counters') or {}).get(key,{}).get('bytes') for x in (v6,v7)])),'Current kernel counter')
+        b+=ui.metric(label,ident,sp['outbytes' if key=='OUT' else 'backbytes'],'Current kernel counter')
     b+='</div><div class="tablewrap"><table><thead><tr><th scope="col">RouterOS</th><th>Ready leases</th><th>Tracked flows</th><th>Upload packets</th><th>Reply packets</th><th>New admissions (packets)</th></tr></thead><tbody>'
     for ver,v,flows in ((6,v6,flows6),(7,v7,flows7)):
         c=v.get('counters') or {}
@@ -62,7 +77,7 @@ def page(d):
     b+='</tbody></table></div><p class="footnote">Totals reset if the owned kernel rules are recreated. A dash means unavailable, not zero.</p></section>'
     if not full:b+='<p class="warn">Port telemetry incomplete or stale. Missing values are not zero.</p>'
     if d.get('updated') is not None:b+='<p><small>Sample UTC: '+time.strftime('%H:%M:%S',time.gmtime(d['updated']))+' · refreshes automatically</small></p>'
-    b+='<section><div class="section-head"><div><h3>Destination port activity</h3><p>All '+str(len(PORTS))+' configured ports · current tracked TCP/UDP connections</p></div><input class="search" data-filter="ports-live" placeholder="Search ports…" aria-label="Search ports"></div><div class="tablewrap"><table><thead><tr><th>Port</th><th>Policy</th><th>v6 TCP</th><th>v6 UDP</th><th>v7 TCP</th><th>v7 UDP</th><th>Total TCP</th><th>Total UDP</th><th>Activity</th></tr></thead><tbody id="ports-live">'
+    b+='<section><div class="section-head"><div><h3>Destination port activity</h3><p>All '+str(len(PORTS))+' configured ports · tracked TCP/UDP connections · 10-second sampling</p></div><input class="search" data-filter="ports-live" placeholder="Search ports…" aria-label="Search ports"></div><div class="tablewrap"><table><thead><tr><th>Port</th><th>Policy</th><th>v6 TCP</th><th>v6 UDP</th><th>v7 TCP</th><th>v7 UDP</th><th>Total TCP</th><th>Total UDP</th><th>Activity</th></tr></thead><tbody id="ports-live">'
     for p in PORTS:
         a,b1,c,e=(count(v6,p,'tcp'),count(v6,p,'udp'),count(v7,p,'tcp'),count(v7,p,'udp'))
         tcp,udp=total(a,c),total(b1,e);n=total(tcp,udp)

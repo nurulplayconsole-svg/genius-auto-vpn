@@ -58,13 +58,14 @@ class Monitor(unittest.TestCase):
     def test_rates_and_privacy(self):
         with patch.object(mon,'marker',return_value=True),patch.object(mon,'table_sample',side_effect=lambda v:mon.inspect_table(table(v),v)),patch.object(mon,'conn_counts',side_effect=lambda v:mon.zero()):
             a,cache=mon.sample()
-            cache={v:(t-10,x) for v,(t,x) in cache.items()}
+            cache={v:(t-1,x) for v,(t,x) in cache.items()}
             b,_=mon.sample(cache)
         self.assertEqual(b['versions']['7']['out_bps'],0)
         self.assertEqual(len(a['ports']),71);self.assertEqual(tuple(a['ports']),ui.PORTS)
         self.assertNotIn('8.8.8.8',json.dumps(a))
         h=ui.page(a);self.assertEqual(h.count('>TCP + UDP<'),71);self.assertIn('>Idle<',h)
         self.assertIn('Destination port activity',h)
+        self.assertIn('1-second sampling',h)
     def test_no_confusing_zero_on_partial(self):
         d={'updated':int(time.time()),'enabled':True,'versions':{'6':{'flows':mon.zero()},'7':{'flows':None}}}
         h=ui.page(d);self.assertIn('incomplete or stale',h);self.assertNotIn('>Idle<',h)
@@ -100,12 +101,40 @@ with tempfile.TemporaryDirectory() as d:
             status,h=get(path,session)
             assert status==200 and h.count(b'>TCP + UDP<')==71
             assert b'Destination port activity' in h
+        for path in ('/api/ports-speed','/assets/port_speed81.js'):
+            assert get(path)[0]==303
+            assert get(path,session,'bad')[0]==403
+            assert get(path,session)[0]==200
         status,h=get('/port-monitoring',session)
+        assert b'/assets/port_speed81.js' in h
         assert b'href="/port-monitoring" aria-current="page"' in h
     finally:srv.shutdown();srv.server_close();thread.join()
 """
         r=subprocess.run([sys.executable,'-B','-c',program],cwd=P/'genius-auto-vpn-r5-admin',capture_output=True,text=True,timeout=20)
         self.assertEqual(r.returncode,0,r.stderr)
+    def test_fast_counter_path_never_reads_conntrack(self):
+        with patch.object(mon,'marker',return_value=True),patch.object(mon,'table_sample',side_effect=lambda v:mon.inspect_table(table(v),v)),patch.object(mon,'conn_counts',side_effect=AssertionError('blocking flow read')):
+            cacheflows={6:(time.monotonic(),mon.zero()),7:(time.monotonic()-30,mon.zero())}
+            d,c=mon.sample(flows=cacheflows)
+            self.assertIsNotNone(d['versions']['6']['flows'])
+            self.assertIsNone(d['versions']['7']['flows'])
+            self.assertEqual(mon.INTERVAL,1)
+            self.assertEqual(mon.FLOW_INTERVAL,10)
+            d,_=mon.sample({v:(t-1,x) for v,(t,x) in c.items()},cacheflows)
+            self.assertTrue(ui.speed_snapshot(d)['live'])
+            self.assertEqual(d['versions']['7']['out_bps'],0)
+            d['versions']['7']['counter_updated']-=10
+            self.assertFalse(ui.speed_snapshot(d)['live'])
+            self.assertEqual(ui.speed_snapshot(d)['up'],'—')
+    def test_rate_handles_counter_reset_and_delayed_sample(self):
+        with patch.object(mon,'marker',return_value=True),patch.object(mon,'table_sample',side_effect=lambda v:mon.inspect_table(table(v),v)):
+            _,c=mon.sample(flows={})
+            old={v:(t-10,x) for v,(t,x) in c.items()}
+            d,_=mon.sample(old,{})
+            self.assertIsNone(d['versions']['6']['out_bps'])
+            old={v:(t-1,{k:dict(z,bytes=z['bytes']+1000) for k,z in x.items()}) for v,(t,x) in c.items()}
+            d,_=mon.sample(old,{})
+            self.assertIsNone(d['versions']['7']['back_bps'])
     def test_sample_output_bounds(self):
         with self.assertRaises(ValueError):mon.run_read([sys.executable,'-c','print("x"*1000)'],lambda x:None,limit=10)
         with self.assertRaises(ValueError):mon.run_read([sys.executable,'-c','import time;time.sleep(2)'],lambda x:None,timeout=.1)

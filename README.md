@@ -571,3 +571,14 @@ directory. Fresh and restored installations include the page and sampler
 automatically. The source update requires exact authenticated panel anchors,
 live kernel readback and a root-only code backup; it restarts only the panel
 backend, not any VPN or routing service. No firewall or MikroTik change.
+
+### R81.25L — live one-second port speed
+
+Existing marked forwarding counters are sampled every second, with the
+actual elapsed interval used for rate calculation. Slow mark-filtered
+conntrack scans run independently every ten seconds. The authenticated
+Port Monitoring page reads a compact speed-only response every second
+while visible, leaving the existing full-table refresh independent.
+Counter resets, delayed samples and missing/stale values are unavailable,
+not zero. Upgrade the accepted K deployment using source_port_speed81.py;
+only the telemetry sampler and panel backend are restarted.

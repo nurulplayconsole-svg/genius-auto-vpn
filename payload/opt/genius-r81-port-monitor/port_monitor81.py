@@ -5,6 +5,7 @@ No firewall writes, connection resets, accounting sysctl, endpoint storage or
 router API. Per-port counts are conntrack entries, not an app classifier.
 """
 import ipaddress, json, os, grp, re, selectors, stat, subprocess, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
 sys.path.insert(0, '/opt/genius-fast77')
@@ -12,7 +13,9 @@ from r8125_port_policy import PORTS
 from r8125_port_gate import MARKS, TABLES, PORTSET, READY
 
 REPORT=Path('/var/lib/genius-r73-telemetry/ports81.json')
-INTERVAL=10
+INTERVAL=1
+FLOW_INTERVAL=10
+FLOW_MAX_AGE=25
 MAX_DUMP=16*1024*1024
 MAX_LINE=8192
 ACTIONS=('NEW','OUT','BACK','NAT')
@@ -131,28 +134,44 @@ def marker():
         return stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022 and MARKER.read_bytes()==b'R8125_PORT_POLICY_ENABLED\n'
     except FileNotFoundError:return False
 
-def sample(previous=None):
+def read_flows():
+    """Slow conntrack reads never block the one-second counter sampler."""
+    out={}
+    for v in (6,7):
+        try:out[v]=(time.monotonic(),conn_counts(v))
+        except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+            out[v]=(time.monotonic(),None)
+        else:out[v]=(time.monotonic(),out[v][1])
+    return out
+
+def sample(previous=None,flows=None):
     result={'schema':1,'updated':None,'enabled':None,'versions':{},'ports':list(PORTS)}
     try:result['enabled']=marker()
     except (OSError,ValueError):pass
     cache={}
     for v in (6,7):
-        d={'ready':None,'counters':None,'flows':None,'out_bps':None,'back_bps':None}
+        d={'ready':None,'counters':None,'flows':None,'out_bps':None,'back_bps':None,'counter_updated':None}
         try:
             ready,counters=table_sample(v)
             d['ready']=ready
             ts=time.monotonic()
             old=(previous or {}).get(v)
-            if old and 1<=ts-old[0]<=40:
+            if old and .5<=ts-old[0]<=3.5:
                 for key,field in (('OUT','out_bps'),('BACK','back_bps')):
                     n=counters[key];p=old[1][key]
                     if n['handle']==p['handle'] and n['bytes']>=p['bytes']:
                         d[field]=round(8*(n['bytes']-p['bytes'])/(ts-old[0]))
             cache[v]=(ts,counters)
+            d['counter_updated']=int(time.time())
             d['counters']={k:{'packets':x['packets'],'bytes':x['bytes']} for k,x in counters.items()}
         except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):pass
-        try:d['flows']=conn_counts(v)
-        except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):pass
+        if flows is None: # one-shot diagnostic retains a full synchronous read
+            try:d['flows']=conn_counts(v)
+            except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):pass
+        else:
+            stamp,counts=flows.get(v,(None,None))
+            if stamp is not None and 0<=time.monotonic()-stamp<=FLOW_MAX_AGE:
+                d['flows']=counts
         result['versions'][str(v)]=d
     result['updated']=int(time.time())
     return result,cache
@@ -175,11 +194,19 @@ def main():
         print(json.dumps(sample()[0],separators=(',',':')))
         return
     if sys.argv[1:]:raise SystemExit('INVALID_MODE')
-    previous=None
-    while True:
-        start=time.monotonic()
-        data,previous=sample(previous)
-        publish(data)
-        time.sleep(max(1,INTERVAL-(time.monotonic()-start)))
+    previous=None;flows={};future=None;next_flow=0
+    with ThreadPoolExecutor(max_workers=1,thread_name_prefix='conntrack-read') as pool:
+        while True:
+            start=time.monotonic()
+            if future is not None and future.done():
+                try:flows=future.result()
+                except Exception:flows={}
+                future=None
+            if future is None and start>=next_flow:
+                future=pool.submit(read_flows)
+                next_flow=start+FLOW_INTERVAL
+            data,previous=sample(previous,flows)
+            publish(data)
+            time.sleep(max(.05,INTERVAL-(time.monotonic()-start)))
 
 if __name__=='__main__':main()

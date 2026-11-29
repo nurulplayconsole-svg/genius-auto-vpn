@@ -44,7 +44,7 @@
   "opt/genius-auto-vpn-r41/write_probe.py": "820d9a657d982f84b7e14468a3d334498ad2c237ce9e17aa88e3d38696eef0dd",
   "opt/genius-auto-vpn-r46/feed_policy.py": "0170d4814214f8a7456712ec5e8f183e55dcc75efb9cf382ccc0049aa6619c79",
   "opt/genius-auto-vpn-r46/policy_snapshot.py": "0e66ef0a9f3a265378e6e097d3f77fe69b434ddca0e728b5b7aa8768781e6b72",
-  "opt/genius-auto-vpn-r5-admin/admin_panel.py": "9b5f0a57b133fb40d90792cfcbea23c00244d075a042d49cccba2aff855e4986",
+  "opt/genius-auto-vpn-r5-admin/admin_panel.py": "554c24fbeef821f3ecda09ff5d2b9753fa585088d8638b80542f5f242bcea36c",
   "opt/genius-auto-vpn-r5-admin/app_policy.py": "1c433516d996a014a333b94712b462613f4c89d519ba016b5771a427ee411a1c",
   "opt/genius-auto-vpn-r5-admin/bootstrap.py": "18bac5e8e2dcd020f44703dfe915f17d376cc24da20775b4739e2999f9f8b592",
   "opt/genius-auto-vpn-r5-admin/broker_client.py": "38b04ca3d0e57bb0b51e0ea7686d5d1a6028abc9fd485989c290ececabcfd153",
@@ -53,7 +53,8 @@
   "opt/genius-auto-vpn-r5-admin/management.py": "904a52795346ee85859e63646cead34e89e6bc2631303eddd7ccc3d4d8348299",
   "opt/genius-auto-vpn-r5-admin/monitor_runtime.py": "e0df921ed1002954eb7dddc9d641bc941bcfae3f3fd58316f63c6b32cd7db301",
   "opt/genius-auto-vpn-r5-admin/one_import.py": "bfb91ef62a27dd709209b0a8ebde9968dc88c228cee78ec0427e7051aecdfa16",
-  "opt/genius-auto-vpn-r5-admin/port_monitor_ui81.py": "841154033aa67fa4f7f77a9d1ee567f43dcb4248bcb738cc271a4444fa492bd2",
+  "opt/genius-auto-vpn-r5-admin/port_monitor_ui81.py": "ab636b6dff1a0b65273ebfdfd2127bf05b45388fd3acd649f571a04d73c637ef",
+  "opt/genius-auto-vpn-r5-admin/port_speed81.js": "ff090a0d2f74c60216b92545b5dec9e3a1ec3e8b0117e148591a84a1814be5c6",
   "opt/genius-auto-vpn-r5-admin/r15_ui.py": "bd4506682696c62a6aaf2d343a51aee8a561b086f1b53b6372ad7dfbe85ad9cb",
   "opt/genius-auto-vpn-r5-admin/r56_control.py": "f35a93e46f40605f8b336fa60ddd58b7646f6f0d4a41028b7fc6c3db06085eca",
   "opt/genius-auto-vpn-r5-admin/r56_ui.py": "2056d98e9650996221dbe5cb6d7323f4f6f225922baf53eca449c805a21c8694",
@@ -132,5 +133,5 @@
   "opt/genius-r79-sources/collector_bridge.py": "15b967503c325f1acff017ea1514fd581d909a86c69b0649c4a8f127ea95ff35",
   "opt/genius-r79-sources/feeds79.py": "50aac012db8a90e78af5e2dab4d8f1bb4fa88b00c8eb3037f41b19aea63489a8",
   "opt/genius-r79-sources/source_config.py": "c875e5410c829b6824e8d515d4facb398b461df6f0b613c7e993fdd05c7bddd7",
-  "opt/genius-r81-port-monitor/port_monitor81.py": "a8585fcdb8b17e47c6b5cbcd5b7536085f02098a4c554a0206e352e943b67307"
+  "opt/genius-r81-port-monitor/port_monitor81.py": "0258f61443a0aa43075c05bc82a3499a44a6af89e4f5b40fcba7537bfefadbda"
 }

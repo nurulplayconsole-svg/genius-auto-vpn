@@ -187,11 +187,15 @@ def handler(store,host,proxy_token,direct_host=None):
                 n=nonce();return self.send(200,login_page(n),cookie='__Host-genius-login='+n+'; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=300')
             s=self.session()
             if not s:return self.send(303,location='/login')
+            if self.path=='/api/ports-speed':
+                return self.send(200,json.dumps(port_monitor_ui81.speed_snapshot(port_monitor_ui81.load()),separators=(',',':')).encode(),content_type='application/json; charset=utf-8')
+            if self.path=='/assets/port_speed81.js':
+                return self.send(200,Path(port_monitor_ui81.__file__).with_name('port_speed81.js').read_bytes(),content_type='application/javascript; charset=utf-8')
             if self.path=='/api/ports':
                 return self.send(200,port_monitor_ui81.page(port_monitor_ui81.load()).encode())
             if self.path=='/port-monitoring':
                 b=r73_ui.live_note()+'<div id="live-policy" data-endpoint="/api/ports">'+port_monitor_ui81.page(port_monitor_ui81.load())+'</div>'
-                return self.send(200,layout(PAGES[self.path],b,s))
+                return self.send(200,layout(PAGES[self.path],b+'<script src="/assets/port_speed81.js" defer></script>',s))
             if self.path=='/api/live':
                 return self.send(200,json.dumps(r73_ui.load(),separators=(',',':')).encode(),content_type='application/json; charset=utf-8')
             if self.path=='/assets/r73.js':
