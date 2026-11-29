@@ -206,6 +206,11 @@ def handler(store,host,proxy_token,direct_host=None):
                 return self.send(200,layout(PAGES.get(self.path,'MikroTik VPN'),r73_ui.dashboard(r73_ui.load(),self.path!='/'),s))
             if self.path=='/health':return self.send(200,layout('Health',r73_ui.health(r73_ui.load()),s))
             if self.path=='/settings':return self.send(200,layout('Settings',r73_ui.settings(),s))
+            if self.path.startswith('/routing?manual_page='):
+                try:page=manual_prefix_ui81.page_number(self.path[len('/routing?manual_page='):])
+                except ValueError:return self.send(400)
+                b=manual_prefix_ui81.controls(s,page=page)+r73_ui.live_note()+'<div id="live-policy" data-endpoint="/api/policy/routing">'+r56_ui.source_page(r56_ui.load_report())+manual_prefix_ui81.status()+'</div>'+r79_ui.controls(s)
+                return self.send(200,layout(PAGES['/routing'],b,s))
             policy_views={'/routing':r56_ui.source_page,'/intelligence':r56_ui.prefix_page,'/routing-history':r56_ui.history_page}
             if self.path=='/api/policy/routing':
                 return self.send(200,(r56_ui.source_page(r56_ui.load_report())+manual_prefix_ui81.status()).encode())
@@ -258,10 +263,11 @@ def handler(store,host,proxy_token,direct_host=None):
                 return self.send(303,location='/admins')
             if self.path=='/manual-prefix':
                 if not s[2]:return self.send(403)
-                try:notice=manual_prefix_ui81.change(s,d);code=200
+                page=1
+                try:page=manual_prefix_ui81.page_number(d.get('page','1'));notice=manual_prefix_ui81.change(s,d);code=200
                 except (OSError,ValueError,TypeError,KeyError):
                     notice='No change: invalid/protected IP, capacity exceeded, stale feed report or configuration requires review.';code=400
-                b=manual_prefix_ui81.controls(s,notice)+r73_ui.live_note()+'<div id="live-policy" data-endpoint="/api/policy/routing">'+r56_ui.source_page(r56_ui.load_report())+manual_prefix_ui81.status()+'</div>'+r79_ui.controls(s)
+                b=manual_prefix_ui81.controls(s,notice,page=page)+r73_ui.live_note()+'<div id="live-policy" data-endpoint="/api/policy/routing">'+r56_ui.source_page(r56_ui.load_report())+manual_prefix_ui81.status()+'</div>'+r79_ui.controls(s)
                 return self.send(code,layout(PAGES['/routing'],b,s))
             if self.path=='/api-source':
                 now=time.monotonic();privileged_attempts[:]=[x for x in privileged_attempts if now-x<300]
