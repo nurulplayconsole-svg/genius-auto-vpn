@@ -28,6 +28,7 @@ import panel_config as panel
 import private_config as private
 import render_payload as render
 import coexist81 as co
+import manual_prefix81 as manual
 
 HERE=Path(__file__).resolve().parent
 ACCOUNT="geniusautovpn5"
@@ -342,7 +343,7 @@ def seed_state(owner,password):
     return token
 
 
-def check_policy_report(registry, report, policy):
+def check_policy_report(registry, report, policy, manual_config=None):
     expected={x["id"]:("OK" if x["enabled"] else "DISABLED") for x in registry["rows"]}
     rows=report["rows"]
     require(expected and any(x=="OK" for x in expected.values()) and
@@ -352,6 +353,14 @@ def check_policy_report(registry, report, policy):
             report["policy_revision"]==policy["policy_sha256"] and
             report["prefixes"]==policy["prefix_count"],"FEED_POLICY_BINDING")
     require(0<=time.time()-report["updated"]<=120,"FEED_REPORT_STALE")
+    if manual_config is not None:
+        rows=manual.validate(manual_config)["prefixes"]
+        m=report.get("manual",{})
+        require(m.get("revision")==manual.revision(rows) and m.get("configured")==rows and
+                m.get("included")==rows and m.get("status")==("INCLUDED" if rows else "EMPTY"),
+                "MANUAL_PREFIX_RESTORE_NOT_READY")
+        require(manual.merged(m["automatic_destinations"]+rows)==policy["destinations"],
+                "MANUAL_PREFIX_POLICY_BINDING")
 
 
 def initial_policy():
@@ -359,7 +368,7 @@ def initial_policy():
     registry=json.loads(Path("/var/lib/genius-r79-sources/config/sources.json").read_text())
     d=json.loads(REPORT.read_text())
     policy=json.loads(POLICY.read_text())
-    check_policy_report(registry,d,policy)
+    check_policy_report(registry,d,policy,manual.read())
     cmd(sys.executable,"-B","/opt/genius-auto-vpn-r55/policy_snapshot.py",str(POLICY))
     say("R81_CONFIGURED_FEEDS=PASS")
 

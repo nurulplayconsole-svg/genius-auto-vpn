@@ -17,6 +17,7 @@ import r56_control
 import r73_ui
 import r79_ui
 import port_monitor_ui81
+import manual_prefix_ui81
 import json
 
 OWNER='__R81_OWNER__'; PORT=18645; ITER=600_000; TTL=3600
@@ -206,11 +207,13 @@ def handler(store,host,proxy_token,direct_host=None):
             if self.path=='/health':return self.send(200,layout('Health',r73_ui.health(r73_ui.load()),s))
             if self.path=='/settings':return self.send(200,layout('Settings',r73_ui.settings(),s))
             policy_views={'/routing':r56_ui.source_page,'/intelligence':r56_ui.prefix_page,'/routing-history':r56_ui.history_page}
+            if self.path=='/api/policy/routing':
+                return self.send(200,(r56_ui.source_page(r56_ui.load_report())+manual_prefix_ui81.status()).encode())
             if self.path.startswith('/api/policy') and self.path[11:] in policy_views:
                 return self.send(200,policy_views[self.path[11:]](r56_ui.load_report()).encode())
             if self.path in policy_views:
                 b=r73_ui.live_note()+'<div id="live-policy" data-endpoint="/api/policy'+self.path+'">'+policy_views[self.path](r56_ui.load_report())+'</div>'
-                if self.path=='/routing':b+=r79_ui.controls(s)
+                if self.path=='/routing':b=manual_prefix_ui81.controls(s)+b.removesuffix('</div>')+manual_prefix_ui81.status()+'</div>'+r79_ui.controls(s)
                 return self.send(200,layout(PAGES[self.path],b,s))
             if self.path in ('/vpn','/routers','/router-list'):
                 b=r15_ui.render(self.path,store,s) if r15_ui.enabled() else '<section>Enrollment service unavailable.</section>'
@@ -253,6 +256,13 @@ def handler(store,host,proxy_token,direct_host=None):
                 try:store.mutate(s[0],a,d['target'],d.get('new',''),d.get('password',''))
                 except (ValueError,sqlite3.IntegrityError,PermissionError) as e:return self.send(400,admins_page(store,s,'Account change rejected. Check username, password or duplicate account.'))
                 return self.send(303,location='/admins')
+            if self.path=='/manual-prefix':
+                if not s[2]:return self.send(403)
+                try:notice=manual_prefix_ui81.change(s,d);code=200
+                except (OSError,ValueError,TypeError,KeyError):
+                    notice='No change: invalid/protected IP, capacity exceeded, stale feed report or configuration requires review.';code=400
+                b=manual_prefix_ui81.controls(s,notice)+r73_ui.live_note()+'<div id="live-policy" data-endpoint="/api/policy/routing">'+r56_ui.source_page(r56_ui.load_report())+manual_prefix_ui81.status()+'</div>'+r79_ui.controls(s)
+                return self.send(code,layout(PAGES['/routing'],b,s))
             if self.path=='/api-source':
                 now=time.monotonic();privileged_attempts[:]=[x for x in privileged_attempts if now-x<300]
                 if len(privileged_attempts)>=60:return self.send(429,b'Try again later')

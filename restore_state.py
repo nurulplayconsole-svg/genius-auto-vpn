@@ -164,6 +164,7 @@ def plan(files, validate_registry):
     return {'counts':counts,'v7_vaults':len(v7),'v6_vaults':len(v6),
             'journals':journals,'journal_pending':pending,'journal_dormant':dormant,
             'port_journals':ports,
+            'manual_prefixes': len(snap.manual_prefix81.validate(json.loads(files[snap.S+'manual-prefixes.json']))['prefixes']) if snap.S+'manual-prefixes.json' in files else 0,
             'additional_ports':len(snap.port_config81.validate(json.loads(files[snap.A+'port-policy.json']))) if snap.A+'port-policy.json' in files else 0,
             'sources':len(registry['rows']),'enabled_sources':sum(r['enabled'] for r in registry['rows']),
             'admin_reset_required':True,'entries':entries}

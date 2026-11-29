@@ -16,8 +16,9 @@ DEST=Path('/opt/genius-r81-github-backup')
 UNITS=Path('/etc/systemd/system')
 NAME='genius-r81-github-backup'
 HASHES={
+    'manual_prefix81.py':'eae761df40e7a62429f3240a8fac263e81d4ec5c0ae1399eefc8fab77cf52cd1',
     'port_config81.py':'5539b369f97b94eb54a8973c3c5de01fac2d264cbbf14e3bda612e774682f451',
-    'recovery_snapshot.py':'b75c5f7e82a68e7312e9f9718fb7409711d303eadd6c4c735e31dfa7ad407f03',
+    'recovery_snapshot.py':'368727fc73e2c4d336960e540de4b54cdee0c4f5a07e6d57b6c87c42beec0f2d',
     'portable_recovery.py':'8363693c0184b002012fbed0d6b2c67d8a9aca40985c441a03c9969c93ed9f43',
     'github_backup.py':'91094787dc99e40d94c4f51dcbe6fc773a4eb298d7b79274b898cc9b788d2175',
 }

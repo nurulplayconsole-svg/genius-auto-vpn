@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.parse import urljoin
 import base_feed as base
 import source_config as cfg
+import manual_prefix81 as manual
 import collector_bridge as bridge
 COLLECTOR_MODE="__R81_COLLECTOR_MODE__"
 COEXIST="__R81_COEXIST__"=="YES"
@@ -302,6 +303,7 @@ def main():
     with cfg.locked():
         require(cfg.load()==registry,'REGISTRY_CHANGED_RETRY')
         d,cache,report=compile_all(registry,cache,results,now)
+        d,report=manual.policy_union(d,report,manual.read_for_feed(),base.net4)
         cfg.atomic(CACHE,cache)
         cfg.atomic(Path(a.output),d)
         cfg.atomic(cfg.REPORT,report,0o640,grp.getgrnam('geniusautovpn5').gr_gid)

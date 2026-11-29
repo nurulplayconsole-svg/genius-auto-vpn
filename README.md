@@ -600,3 +600,24 @@ and pending router sync. Encrypted recovery includes the optional validated
 policy file (old backups remain compatible). Current-source code upgrade
 requires successful existing-fleet and isolated kernel checks; actual new
 port packet acceptance remains pending the first owner-requested addition.
+
+### R81.25N: manual IPv4 / subnet routing
+
+Application Routing includes an owner-only Add IP / Subnet form, with exact
+saved CIDR display and confirmed removal. Bare IPv4 addresses become /32;
+host-bit CIDRs are normalized, overlaps and duplicate address coverage are
+collapsed without inferring other addresses. The same periodic API feed
+compiler merges saved manual destinations with the existing automatic union,
+under the existing source lock. Both RouterOS versions use the same verified
+prefix forwarding/lease mechanism. Private/protected infrastructure and
+server IPs are rejected, as are unsupported broad prefixes or requests that
+exceed the existing 128 merged-prefix / 65,536 IPv4-address / 3500-byte API
+capacity. Manual additions persist even if currently covered by an API. If a
+future automatic feed growth makes the union exceed capacity, the API union
+remains unchanged and manual policy reports REVIEW rather than silently
+claiming full routing. Removal only withdraws manual coverage; other policy
+sources can still route that traffic. Manual data is included in the encrypted
+backup and exact restore. Target activation checks the restored manual policy
+binding before opening forwarding. The live upgrade only changes the feed,
+panel and backup code; no VPN transport or routing service restart is needed.
+New manually selected traffic requires actual router readback and packet test.

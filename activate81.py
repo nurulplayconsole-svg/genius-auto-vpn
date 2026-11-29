@@ -80,7 +80,7 @@ def prepare(p,counts):
     f.new(STATE,json.dumps({'wan':p['wan'],'local':p['local_ipv4'],'gateway':p['wan_gateway'],'counts':counts,'coexist':isolated}))
     dest=Path('/opt/genius-r81-recovery')
     f.mkdir(dest)
-    for name in ('activate81.py','fresh_install.py','host_preflight.py','install_gate.py','panel_config.py','private_config.py','render_payload.py','coexist81.py'):
+    for name in ('activate81.py','fresh_install.py','host_preflight.py','install_gate.py','panel_config.py','private_config.py','render_payload.py','coexist81.py','manual_prefix81.py'):
         f.new(dest/name,(f.HERE/name).read_bytes())
     units=Path('/etc/systemd/system')
     f.new(units/SERVICE,SERVICE_TEXT+(co.unit_suffix() if isolated else ''),0o644)
@@ -181,7 +181,7 @@ def tick():
     except (OSError,ValueError):
         f.say('R81_ACTIVATION_WAIT=FIRST_SYNC');return
     try:
-        f.check_policy_report(read_obj(Path('/var/lib/genius-r79-sources/config/sources.json')),read_obj(f.REPORT),policy)
+        f.check_policy_report(read_obj(Path('/var/lib/genius-r79-sources/config/sources.json')),read_obj(f.REPORT),policy,f.manual.read())
     except (OSError,ValueError,f.Review):
         f.say('R81_ACTIVATION_WAIT=SOURCE_REPORT');return
     if not ready(a,b,policy,d['counts'],time.time()):

@@ -17,6 +17,7 @@ import subprocess
 import time
 import ipaddress
 import port_config81
+import manual_prefix81
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -36,7 +37,7 @@ S = 'var/lib/genius-r79-sources/config/'
 DBS = (P, M, 'var/lib/genius-auto-vpn-r41/staging.sqlite3', D)
 REQUIRED = frozenset((*DBS, K, 'etc/genius-auto-vpn-r18/monitor.key',
                      V+'fleet.json', V+'vault.key', C, S+'sources.json'))
-OPTIONAL = frozenset((A+'port-policy.json', A+'r56-control.json', A+'r49-stage/r49-stage.json',
+OPTIONAL = frozenset((S+'manual-prefixes.json', A+'port-policy.json', A+'r56-control.json', A+'r49-stage/r49-stage.json',
                       A+'r53-stage/r49-stage.json',
                       'var/lib/genius-auto-vpn-r55/r56-history.json',
                       'var/lib/genius-r73-telemetry/ledger.json'))
@@ -203,6 +204,7 @@ def validate(files):
     for n,b in files.items():
         if n.endswith('.json'):
             json.loads(b)
+    if S+'manual-prefixes.json' in files:manual_prefix81.validate(json.loads(files[S+'manual-prefixes.json']))
     if A+'port-policy.json' in files:port_config81.validate(json.loads(files[A+'port-policy.json']))
     # Check that every SQLite copy is readable. Preserve the dormant staging journal too.
     for name in DBS:
