@@ -131,7 +131,7 @@ def cleanup(v,peer,identity,journal,reader,writer):
     old=pilot.clear_previous_lease()
     if j is not None:journal.path.unlink()
     return {'router':name,'removed':removed,'old_lease_entries_removed':old,'remaining':0,'journal_remaining':journal.path.exists(),'result':'PASS'}
-def run_v7():
+def run_v7(job=cleanup):
     sys.path.insert(0,'/opt/genius-auto-vpn-r55')
     import fleet_transport as ft
     from reconcile import inventory,binding
@@ -157,11 +157,11 @@ def run_v7():
                     s.settimeout(8);s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,b'g-auto-v7\0');s.bind(('10.253.246.1',0));s.connect((p['ip'],port))
                     login(s,u,pw,identity,7)
                     emit('API_CONNECTED',{'router':TARGETS[7][0]})
-                    return cleanup(7,p['ip'],bid+':'+gen,Journal(d/'r81-health-counter.json'),lambda path,fields,q=():read(s,path,fields,q),lambda w:exchange(s,w))
+                    return job(7,p['ip'],bid+':'+gen,Journal(d/'r81-health-counter.json'),lambda path,fields,q=():read(s,path,fields,q),lambda w:exchange(s,w))
         except (TimeoutError,ConnectionError,OSError):
             if attempt:raise
             emit('RECONNECT',{'router':TARGETS[7][0]});time.sleep(.5)
-def run_v6():
+def run_v6(job=cleanup):
     sys.path[:0]=['/opt/genius-l2tp-r70','/opt/genius-fast77']
     import fleet as f
     with retry_lock(f.lock,seconds=60):
@@ -175,7 +175,7 @@ def run_v6():
         with f.api_socket(row,a['port'],links[peer]) as s:
             login(s,u,pw,(a['identity'],a['board']),6)
             emit('API_CONNECTED',{'router':TARGETS[6][0]})
-            return cleanup(6,peer,identity,Journal(f.STATE/('r81-health-counter-'+str(row['slot'])+'.json')),lambda path,fields,q=():read(s,path,fields,q),lambda w:exchange(s,w))
+            return job(6,peer,identity,Journal(f.STATE/('r81-health-counter-'+str(row['slot'])+'.json')),lambda path,fields,q=():read(s,path,fields,q),lambda w:exchange(s,w))
 def main():
     if sys.argv[1:]==['--v7-worker']:
         emit('V7',run_v7());return
