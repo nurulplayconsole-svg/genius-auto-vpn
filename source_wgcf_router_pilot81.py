@@ -64,12 +64,42 @@ def pilot_lock(factory,seconds=60):
     finally:lock.__exit__(None,None,None)
 def cmd(path,op,fields):
     return [path+op,*['='+k+'='+v for k,v in fields.items()]]
+class FetchRejected(ValueError):
+    """Classified router reply; never carries raw router text or credentials."""
+    def __init__(self,reason,category=None):
+        self.reason=reason;self.category=category
+        super().__init__(reason)
+def classify_fetch_trap(sentence):
+    data={}
+    for word in sentence[1:]:
+        if word.startswith('=') and '=' in word[1:]:
+            k,v=word[1:].split('=',1)
+            if k in ('message','category'):data[k]=v
+    msg=data.get('message','').lower()
+    category=data.get('category')
+    if category not in tuple(str(i) for i in range(10)):category=None
+    # Only report fixed reason codes. Never print the raw message, response
+    # body, router IP, certificate details, source address, or other data.
+    if 'device-mode' in msg or 'device mode' in msg:reason='FETCH_DEVICE_MODE'
+    elif any(x in msg for x in ('not enough permission','permission denied','not permitted','access denied','not allowed','authorization failed')):reason='FETCH_PERMISSION'
+    elif any(x in msg for x in ('ssl','certificate','tls','trusted ca')):reason='FETCH_TLS_VALIDATION'
+    elif any(x in msg for x in ('unknown parameter','unknown argument','no such argument','invalid value','invalid argument','expected end of command','input does not match','bad command name','invalid parameter','unknown command','expected value','invalid value for')):
+        if 'address' in msg and 'src-address' not in msg:reason='FETCH_ADDRESS_ARGUMENT'
+        elif 'as-value' in msg:reason='FETCH_AS_VALUE_ARGUMENT'
+        else:reason='FETCH_ARGUMENT'
+    elif any(x in msg for x in ('connection refused','connection reset','connect failed','could not connect','connection timeout','timed out','timeout','no route','network unreachable','host unreachable','could not resolve','not resolved','failure: resolving')):reason='FETCH_NETWORK'
+    elif re.search(r'\b(?:status|http error|http code)\s*[:=]?\s*[1-5][0-9]{2}\b',msg):reason='FETCH_HTTP_STATUS'
+    elif 'redirect' in msg:reason='FETCH_REDIRECT'
+    elif 'cannot open' in msg or 'file' in msg:reason='FETCH_OUTPUT_REJECTED'
+    elif 'failure' in msg:reason='FETCH_OPERATION_FAILED'
+    else:reason='FETCH_API_REJECTED'
+    return FetchRejected(reason,category)
 def exchange(s,words):
     # Responses to /tool/fetch may carry output in !done rather than !re.
     # No arbitrary remote text or credentials are included in diagnostics.
     end=time.monotonic()+(35 if words[0]=='/tool/fetch' else 12)
     s.settimeout(12);s.sendall(b''.join(exact.encode(len(w.encode()))+w.encode() for w in words)+b'\0')
-    rows=[];total=0;trap=False
+    rows=[];total=0;trap=False;fetch_trap=None
     for _ in range(8194):
         sentence=[]
         for _ in range(128):
@@ -82,10 +112,17 @@ def exchange(s,words):
         else:raise ValueError('API_SENTENCE_LIMIT')
         need(sentence,'API_EMPTY')
         kind=sentence[0]
-        if kind=='!trap':trap=True;continue
+        if kind=='!trap':
+            trap=True
+            if words[0]=='/tool/fetch':fetch_trap=classify_fetch_trap(sentence)
+            continue
         if kind=='!empty':continue
         need(kind in ('!re','!done'),'API_RESPONSE')
-        if kind=='!done':need(not trap,'API_REJECTED')
+        if kind=='!done':
+            if fetch_trap is not None:
+                emit('FETCH_TRAP',{'reason':fetch_trap.reason,'category':fetch_trap.category})
+                raise fetch_trap
+            need(not trap,'API_REJECTED')
         row={}
         for w in sentence[1:]:
             need(w.startswith('=') and '=' in w[1:],'API_FIELD')
@@ -271,6 +308,8 @@ def validate(j,binding):
     # Validate shape and exact narrow scope even when recovering after timeout.
     need(items[1]['match']=={'name':tag+'v','interfaces':tag+'w'},'JOURNAL_VRF')
     need(items[4]['match']=={'comment':tag+'-route','dst-address':DEST+'/32','gateway':tag+'w','routing-table':tag+'v'},'JOURNAL_ROUTE')
+    requested=j.get('route_gateway_request')
+    if requested is not None:need(requested==tag+'w@'+tag+'v','JOURNAL_ROUTE_REQUEST')
     retry=j.get('route_retry')
     if retry is not None:
         need(retry=={'id':items[4]['id'],'from':tag+'w','to':tag+'w@'+tag+'v'} and items[4]['id'] is not None,'JOURNAL_ROUTE_RETRY')
@@ -298,8 +337,33 @@ def cleanup(j,journal,binding,reader,call):
     journal.path.unlink()
     emit('CLEANUP',{'removed':removed,'remaining':0,'router':NAME})
 def fetch(call,table,source):
-    result=call(['/tool/fetch','=url=https://1.1.1.1/cdn-cgi/trace','=address=@'+table,
-        '=src-address='+source,'=check-certificate=yes-without-crl','=output=user','=http-max-redirect-count=0','=duration=12s'])
+    need(re.fullmatch('g81wp[0-9a-f]{8}v',table) and str(ipaddress.IPv4Address(source))==source,'FETCH_SCOPE')
+    # RouterOS documents output=user together with as-value. Use bounded
+    # idle-timeout instead of duration (a read-only field on newer builds).
+    # If the binary API rejects a CLI flag, retry only a known safe syntax.
+    # All variants retain the same VRF, exact destination, source binding,
+    # HTTPS verification, no redirects and no on-router output files.
+    variants=[('VRF_AS_VALUE','@'+table,True),
+              ('VRF_API_VALUES','@'+table,False),
+              ('EXPLICIT_VRF_ADDRESS',DEST+'@'+table,False)]
+    i=0
+    while True:
+        label,addr,as_value=variants[i]
+        args=['/tool/fetch','=url=https://'+DEST+'/cdn-cgi/trace','=address='+addr,
+              '=src-address='+source,'=check-certificate=yes-without-crl','=output=user',
+              '=http-max-redirect-count=0','=idle-timeout=10s']
+        if as_value:args.append('=as-value=')
+        emit('FETCH_ATTEMPT',{'syntax':label,'tls_check':True,'vrf_bound':True,'redirects':0})
+        try:
+            result=call(args)
+            break
+        except FetchRejected as e:
+            if e.reason=='FETCH_ADDRESS_ARGUMENT' and i<2:i=2
+            elif e.reason in ('FETCH_AS_VALUE_ARGUMENT','FETCH_ARGUMENT') and i==0:i=1
+            else:raise
+    emit('FETCH_RESPONSE',{'rows':len(result),'finished':any(r.get('status')=='finished' for r in result),
+          'data_lengths':[len(r['data']) for r in result if 'data' in r],
+          'http_codes':[r['code'] for r in result if re.fullmatch('[1-5][0-9]{2}',r.get('code',''))]})
     need(any(r.get('status')=='finished' for r in result),'FETCH_NOT_FINISHED')
     data=[r['data'] for r in result if 'data' in r]
     need(len(data)==1 and len(data[0])<=4096,'FETCH_RESPONSE_REVIEW')
@@ -386,7 +450,7 @@ def wait_route(reader,items,anchor,peer,phase,attempts=5):
         if i+1<attempts:time.sleep(2)
     return False,retry
 def prove_route(reader,call,items,anchor,peer,j,journal):
-    active,retry=wait_route(reader,items,anchor,peer,'ORIGINAL_GATEWAY',attempts=3)
+    active,retry=wait_route(reader,items,anchor,peer,'INITIAL_QUALIFIED_GATEWAY',attempts=3)
     if active:return
     if not retry:raise ValueError('VRF_ROUTE_INACTIVE_OR_UNPROVEN')
     a=items[4];wire=items[0]['match']['name'];table=items[1]['match']['name']
@@ -442,7 +506,7 @@ def job(version,peer,binding,base_journal,reader,call):
     tag='g81wp'+secrets.token_hex(4)
     items=plan(tag,private,server,address,endpoint,port,listen)
     need(not any(query_object(reader,a) for a in items),'PILOT_COLLISION')
-    j={'schema':1,'binding':binding,'peer':peer,'tag':tag,'items':items}
+    j={'schema':1,'binding':binding,'peer':peer,'tag':tag,'items':items,'route_gateway_request':tag+'w@'+tag+'v'}
     journal.save(j)
     emit('PREFLIGHT',{'router':NAME,'wan_interface':wan,'isolated_vrf':True,'profile_reused':True,'customer_policy_edits':0})
     result=False;stage='ADD'
@@ -453,6 +517,9 @@ def job(version,peer,binding,base_journal,reader,call):
             if a['path']==WG:
                 del f['public-key'];f.update({'private-key':private,'disabled':'yes'})
             elif a['path']==VRF:f['place-before']=anchor
+            elif a['path']==ROUTE:
+                # The previous live OPSS run proved this exact qualifier.
+                f['gateway']=j['route_gateway_request']
             a['attempted']=True;journal.save(j)
             reply=call(cmd(a['path'],'add',f))
             ret=[r.get('ret') for r in reply if OID.fullmatch(r.get('ret',''))]
