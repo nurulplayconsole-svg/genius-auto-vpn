@@ -271,6 +271,9 @@ def validate(j,binding):
     # Validate shape and exact narrow scope even when recovering after timeout.
     need(items[1]['match']=={'name':tag+'v','interfaces':tag+'w'},'JOURNAL_VRF')
     need(items[4]['match']=={'comment':tag+'-route','dst-address':DEST+'/32','gateway':tag+'w','routing-table':tag+'v'},'JOURNAL_ROUTE')
+    retry=j.get('route_retry')
+    if retry is not None:
+        need(retry=={'id':items[4]['id'],'from':tag+'w','to':tag+'w@'+tag+'v'} and items[4]['id'] is not None,'JOURNAL_ROUTE_RETRY')
     need(items[2]['match'].get('allowed-address')==DEST+'/32' and items[2]['match'].get('interface')==tag+'w' and items[3]['match'].get('interface')==tag+'w','JOURNAL_SCOPE')
     return items
 def cleanup(j,journal,binding,reader,call):
@@ -306,6 +309,98 @@ def fetch(call,table,source):
 def counter(r,k):
     try:return int(r.get(k,'0'))
     except ValueError:raise ValueError('PEER_COUNTER_FORMAT')
+# Only the pilot-owned route/table are read and potentially corrected.
+# RouterOS defaults an unqualified gateway lookup to main. Never route
+# through main to force this test: only the same WG interface in its VRF.
+ROUTE_DIAG='comment,dst-address,gateway,routing-table,disabled,dynamic,active,inactive,invalid,immediate-gw,scope,target-scope,distance,static,unreachable,filtered,contribution,afi,blackhole,ecmp'
+def age_seconds(value):
+    if not isinstance(value,str) or not value:return None
+    m=re.fullmatch(r'(?:(\d+)d)?(\d+):(\d{2}):(\d{2})(?:\.\d+)?',value)
+    if m:
+        d,h,mi,se=(int(x or 0) for x in m.groups())
+        return d*86400+h*3600+mi*60+se if mi<60 and se<60 else None
+    m=re.fullmatch(r'(?:(\d+)w)?(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?(?:(\d+)ms)?',value)
+    if m and any(x is not None for x in m.groups()):
+        return sum(int(x or 0)*unit for x,unit in zip(m.groups(),(604800,86400,3600,60,1,0.001)))
+    return None
+def fresh_peer(r,endpoint,port):
+    age=age_seconds(r.get('last-handshake')) if r else None
+    return bool(r and age is not None and age<=90 and r.get('current-endpoint-address')==endpoint and r.get('current-endpoint-port')==str(port) and not on(r.get('disabled')))
+def exact_projection(reader,path,fields,key,value):
+    return exact.one(rows(reader,path,fields,['?'+key+'='+value]),key,value)
+def route_state(reader,items,anchor,peer):
+    '''Read the same owned static path in config, RIB and FIB mapping.'''
+    a=items[4];wire=items[0]['match']['name'];table=items[1]['match']['name'];target=a['match']['dst-address']
+    ip=exact_projection(reader,ROUTE,ROUTE_DIAG,'comment',a['match']['comment'])
+    need(match(a,ip),'PILOT_ROUTE_IDENTITY')
+    # RIB IDs are distinct from /ip/route IDs. Correlate by dedicated table,
+    # destination, configured gateway, and comment when that field is printed.
+    candidates=[r for r in rows(reader,'/routing/route/',ROUTE_DIAG,['?routing-table='+table,'?dst-address='+target,'?#&'])
+                if r.get('routing-table')==table and r.get('dst-address')==target]
+    rib=candidates[0] if len(candidates)==1 and candidates[0].get('gateway') in (wire,wire+'@'+table) and candidates[0].get('comment') in (None,'',a['match']['comment']) else None
+    tab=exact_projection(reader,'/routing/table/','name,fib,dynamic,disabled,invalid,used','name',table)
+    vrfs=rows(reader,VRF,FIELDS[VRF]);v=next((r for r in vrfs if r.get('name')==table),None)
+    vrf_ok=(len(vrfs)==2 and match(items[1],v) and vrfs[0]==v and not on(v.get('disabled')) and vrfs[1].get('.id')==anchor and vrfs[1].get('name')=='main' and vrfs[1].get('interfaces')=='all')
+    iface=exact_projection(reader,'/interface/','name,type,disabled,running','name',wire)
+    addr=query_object(reader,items[3])
+    iface_ok=bool(iface and iface.get('.id')==items[0]['id'] and iface.get('type')=='wg' and off(iface.get('disabled')) and on(iface.get('running')))
+    addr_ok=bool(match(items[3],addr) and addr.get('vrf')==table and addr.get('actual-interface')==wire and not on(addr.get('invalid')) and not on(addr.get('disabled')))
+    fib_ok=bool(tab and on(tab.get('fib')) and not on(tab.get('disabled')) and not on(tab.get('invalid')))
+    def negative(row):
+        return any(on(row.get(k)) for k in ('disabled','inactive','invalid','unreachable','filtered','blackhole','ecmp')) or off(row.get('active'))
+    def immediate(row):
+        g=row.get('immediate-gw','')
+        return g in (wire,wire+'@'+table) or g==DEST+'%'+wire
+    support=bool(vrf_ok and iface_ok and addr_ok and fib_ok and rib and not off(rib.get('static')))
+    # Explicit RIB active + WG next-hop are positive evidence. Missing active
+    # on the reduced IP menu is not alone a negative; an explicit false is.
+    active=bool(support and on(rib.get('active')) and immediate(rib) and not negative(rib) and not negative(ip)
+                and (not ip.get('immediate-gw') or immediate(ip)))
+    # Only retry when the same route exists, explicitly inactive/unreachable,
+    # unresolved, all other topology checks pass, and the gateway is bare.
+    # No guessed alternate routes if the RIB is absent or ambiguous.
+    inactive=bool(rib and (off(rib.get('active')) or on(rib.get('unreachable')) or on(rib.get('inactive'))))
+    retry=bool(support and inactive and not on(ip.get('active')) and ip.get('gateway')==wire and rib.get('gateway')==wire
+               and ip.get('immediate-gw','') in ('','unreachable','unknown') and rib.get('immediate-gw','') in ('','unreachable','unknown')
+               and not any(on(r.get(k)) for r in (ip,rib) for k in ('disabled','filtered','blackhole','ecmp')))
+    def show(row,fields):
+        return {k:row[k] for k in fields.split(',') if row and k in row}
+    report={'ip_route':show(ip,ROUTE_DIAG),'rib_route':show(rib,ROUTE_DIAG),'rib_candidates':len(candidates),'rib_candidate_readback':[show(r,ROUTE_DIAG) for r in candidates[:4]],
+            'table':show(tab,'name,fib,dynamic,disabled,invalid,used'),'vrf_order_and_membership':bool(vrf_ok),
+            'interface':show(iface,'name,type,running,disabled'),
+            'address':show(addr,'interface,actual-interface,vrf,disabled,invalid,dynamic'),
+            'fresh_handshake_age_seconds':age_seconds(peer.get('last-handshake')) if peer else None,
+            'rx':counter(peer,'rx') if peer else 0,'tx':counter(peer,'tx') if peer else 0,
+            'active_proven':active,'qualified_gateway_retry_allowed':retry}
+    return active,retry,report
+def wait_route(reader,items,anchor,peer,phase,attempts=5):
+    for i in range(attempts):
+        active,retry,report=route_state(reader,items,anchor,peer)
+        emit('ROUTE_DIAGNOSTIC',dict(report,phase=phase,attempt=i+1))
+        if active:return True,False
+        if i+1<attempts:time.sleep(2)
+    return False,retry
+def prove_route(reader,call,items,anchor,peer,j,journal):
+    active,retry=wait_route(reader,items,anchor,peer,'ORIGINAL_GATEWAY')
+    if active:return
+    if not retry:raise ValueError('VRF_ROUTE_INACTIVE_OR_UNPROVEN')
+    a=items[4];wire=items[0]['match']['name'];table=items[1]['match']['name']
+    # Refresh immediately before mutation; same owned ID and same VRF.
+    active,retry,report=route_state(reader,items,anchor,peer)
+    emit('ROUTE_DIAGNOSTIC',dict(report,phase='RECHECK_BEFORE_QUALIFICATION'))
+    if active:return
+    need(retry,'ROUTE_RETRY_CONDITIONS_CHANGED')
+    # Journal before exact owned set; both representations are already
+    # accepted by field_matches for cleanup after an uncertain API response.
+    j['route_retry']={'id':a['id'],'from':wire,'to':wire+'@'+table}
+    journal.save(j)
+    emit('ROUTE_QUALIFICATION',{'temporary_owned_route_only':True,'gateway':wire+'@'+table,'table':table})
+    call(cmd(ROUTE,'set',{'.id':a['id'],'gateway':wire+'@'+table}))
+    got=query_object(reader,a)
+    need(match(a,got),'QUALIFIED_ROUTE_IDENTITY')
+    active,_=wait_route(reader,items,anchor,peer,'EXPLICIT_SAME_VRF')
+    need(active,'VRF_ROUTE_QUALIFIED_NOT_PROVEN')
+
 def job(version,peer,binding,base_journal,reader,call):
     need(version==7 and peer==PEER,'PEER_SCOPE')
     journal=Journal(base_journal.path.with_name('r81-warp-router-pilot.json'))
@@ -377,15 +472,25 @@ def job(version,peer,binding,base_journal,reader,call):
         stage='HANDSHAKE'
         for _ in range(16):
             q=query_object(reader,items[2])
-            if q and q.get('current-endpoint-address')==endpoint and q.get('current-endpoint-port')==str(port) and q.get('last-handshake') not in ('',None,'never'):break
+            if match(items[2],q) and fresh_peer(q,endpoint,port):break
             time.sleep(2)
         else:raise ValueError('WARP_HANDSHAKE_TIMEOUT')
-        need(on(query_object(reader,items[4]).get('active')),'VRF_ROUTE_INACTIVE')
+        stage='VRF_ROUTE_PROOF'
+        platform=rows(reader,'/system/resource/','version,board-name')
+        need(len(platform)==1,'PLATFORM_READBACK')
+        emit('PLATFORM',{'version':platform[0].get('version'),'board':platform[0].get('board-name')})
+        prove_route(reader,call,items,anchor,q,j,journal)
+        q=query_object(reader,items[2])
+        need(match(items[2],q) and fresh_peer(q,endpoint,port),'WARP_HANDSHAKE_NOT_FRESH')
         emit('HANDSHAKE',{'router':NAME,'wireguard':True,'outer_socket_vrf':'main','isolated_ipv4_route':True})
         stage='TLS_TRACE'
         rx,tx=counter(q,'rx'),counter(q,'tx')
         fetch(call,tag+'v',str(ipaddress.IPv4Interface(address).ip))
+        active,_,post=route_state(reader,items,anchor,q)
+        emit('ROUTE_DIAGNOSTIC',dict(post,phase='POST_TRACE'))
+        need(active,'POST_TRACE_ROUTE_NOT_PROVEN')
         q=query_object(reader,items[2])
+        need(match(items[2],q) and fresh_peer(q,endpoint,port),'POST_TRACE_HANDSHAKE_NOT_FRESH')
         need(counter(q,'rx')>rx and counter(q,'tx')>tx,'WARP_PACKET_DELTA')
         emit('PROOF',{'router':NAME,'cloudflare_warp_trace':True,'tls_validated':True,'wireguard_packet_delta':True,'customer_forwarding':False,'udp_stun_router_client':'NOT_TESTED','ipv6_router_client':'NOT_TESTED'})
         result=True
