@@ -15,6 +15,7 @@ import tempfile
 import time
 
 from r8125_port_policy import PORTS
+from port_config81 import current_ports
 
 PATHS={'TABLE':'/routing/table/','ROUTE':'/ip/route/','MANGLE':'/ip/firewall/mangle/','NAT':'/ip/firewall/nat/'}
 TAG=re.compile(r'g8125-[0-9a-f]{12}')
@@ -104,7 +105,7 @@ def validate_draft(version,tag,resources):
             common={'chain','action','protocol','in-interface','src-address','dst-address-type','disabled','comment','connection-mark','passthrough'}
             need(ipaddress.IPv4Network(f['src-address']).prefixlen>0,'STAGE_SOURCE')
             if f.get('action')=='mark-connection':
-                need(set(f)==common|{'new-connection-mark','connection-state','dst-address-list','dst-port'} and exact_ports(f['dst-port'])<=set(PORTS),'STAGE_PORT_FIELDS')
+                need(set(f)==common|{'new-connection-mark','connection-state','dst-address-list','dst-port'} and exact_ports(f['dst-port'])<=set(current_ports()),'STAGE_PORT_FIELDS')
                 need(f.get('new-connection-mark')==tag and f.get('connection-mark')=='no-mark' and f.get('connection-state')=='new' and f.get('dst-address-list')==tag+'-admit' and f.get('passthrough')=='true' and f.get('dst-port'),'STAGE_CONNECTION')
             else:need(set(f)==common|{'new-routing-mark'} and f.get('action')=='mark-routing' and f.get('connection-mark')==tag and f.get('new-routing-mark')==tag and f.get('passthrough')=='false','STAGE_ROUTING')
         if kind=='NAT':

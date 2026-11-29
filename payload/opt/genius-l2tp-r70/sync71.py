@@ -100,10 +100,10 @@ def cycle():
         # Withdrawals fenced atomically at start. Keep already-proven current peers only.
         prior={f.peer(x['slot']):links[f.peer(x['slot'])] for x in eligible if (x['slot'],x['api']['gen']) in oldgood}
         replace(prior,targets,ttl)
-        port_enabled=False
+        port_enabled=False;port_cycle_ports=None
         try:
             if ports.enabled():
-                ports.ensure(6,portfast)
+                port_cycle_ports=ports.ensure(6,portfast)
                 prior_port={(x['slot'],x.get('gen')) for x in old.get('rows',[]) if x.get('port_ready') is True and x.get('status')=='SYNCED'}
                 ports.prune(6,portfast,{f.peer(x['slot']):links[f.peer(x['slot'])] for x in eligible if (x['slot'],x['api']['gen']) in prior_port})
                 port_enabled=True
@@ -129,7 +129,7 @@ def cycle():
                 portgood={};print('R8125_V6_HOST_REVIEW='+type(exc).__name__,flush=True)
         result={'updated':int(time.time()),'lease_until':int(time.time())+ttl,'prefixes':len(targets),'revision':rev,'feed_age_seconds':age,'enrolled':len(rows),'ready':len(eligible),'synced':len(good),'review':sum(x['status']=='REVIEW' for x in results),'waiting':len(rows)-len(eligible)+sum(x['status']=='WAITING' for x in results),'rows':results}
         result['status']='REVIEW' if result['review'] else 'SYNCED' if good else 'WAITING'
-        result.update(port_policy_enabled=port_enabled,port_synced=len(portgood),port_review=len(good)-len(portgood) if port_enabled else 0,port_review_reasons=sorted({r.get('port_review') for r in results if isinstance(r.get('port_review'),str)}))
+        result.update(port_configured_ports=ports.matched_config(port_cycle_ports),port_policy_enabled=port_enabled,port_synced=len(portgood),port_review=len(good)-len(portgood) if port_enabled else 0,port_review_reasons=sorted({r.get('port_review') for r in results if isinstance(r.get('port_review'),str)}))
         report(result)
     print('R71_STATUS='+json.dumps({k:v for k,v in result.items() if k!='rows'},separators=(',',':')),flush=True)
 def main():

@@ -582,3 +582,21 @@ while visible, leaving the existing full-table refresh independent.
 Counter resets, delayed samples and missing/stale values are unavailable,
 not zero. Upgrade the accepted K deployment using source_port_speed81.py;
 only the telemetry sampler and panel backend are restarted.
+
+### R81.25M: owner-managed destination ports
+
+Port Monitoring includes an owner-only CSRF-protected Add ports form. Comma or
+whitespace-separated integer ports are deduplicated against the existing 71
+and against one another; duplicate-only submissions do not rewrite policy.
+Up to 128 additional ports are persistent; protected management, DNS, web,
+and tunnel ports are refused. The normal v6/v7 worker cycle updates exact
+TCP/UDP routing, without learned destination IPs. A changed router policy
+uses the established withdrawal/readback/rebuild path; port-only traffic may
+briefly reconverge. The established 12-port grouping is retained rather than
+assuming an unproved single-rule port-list limit. The host port set expands
+atomically with journaled exact old/new readback, preserving existing nft
+rules, handles and leases. The monitor distinguishes configured, pending host,
+and pending router sync. Encrypted recovery includes the optional validated
+policy file (old backups remain compatible). Current-source code upgrade
+requires successful existing-fleet and isolated kernel checks; actual new
+port packet acceptance remains pending the first owner-requested addition.

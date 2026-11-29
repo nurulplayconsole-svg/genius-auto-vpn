@@ -10,6 +10,7 @@ import ipaddress as ip
 import re
 
 from r8125_port_policy import PORTS, exclusions, PROTOCOLS
+from port_config81 import current_ports
 
 WG='genius-auto-vpn-r16'
 PPP='genius-l2tp-r70'
@@ -301,6 +302,7 @@ def intent(version,identity,peer,endpoint,scopes,protected,*,fasttrack=None,othe
     lst=tag+'-admit'
     iface=WG if version==7 else PPP
     resources=[]
+    configured=current_ports()
     if version==7:resources.append(('TABLE',{'name':tag,'fib':'true'}))
     route={'dst-address':'0.0.0.0/0','gateway':iface,'comment':tag+'-route','disabled':'true'}
     route['routing-table' if version==7 else 'routing-mark']=tag
@@ -309,7 +311,7 @@ def intent(version,identity,peer,endpoint,scopes,protected,*,fasttrack=None,othe
         suffix=hashlib.sha256((dev+'\0'+src).encode()).hexdigest()[:12]
         common={'chain':'prerouting','in-interface':dev,'src-address':src,'dst-address-type':'!local','disabled':'true'}
         for proto in PROTOCOLS:
-            for i,ports in enumerate(chunks(PORTS)):
+            for i,ports in enumerate(chunks(configured)):
                 resources.append(('MANGLE',dict(common,action='mark-connection',protocol=proto,
                     **{'connection-state':'new','connection-mark':'no-mark','new-connection-mark':tag,
                        'dst-address-list':lst,'dst-port':ports,'passthrough':'true',

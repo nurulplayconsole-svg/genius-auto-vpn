@@ -194,7 +194,7 @@ def handler(store,host,proxy_token,direct_host=None):
             if self.path=='/api/ports':
                 return self.send(200,port_monitor_ui81.page(port_monitor_ui81.load()).encode())
             if self.path=='/port-monitoring':
-                b=r73_ui.live_note()+'<div id="live-policy" data-endpoint="/api/ports">'+port_monitor_ui81.page(port_monitor_ui81.load())+'</div>'
+                b=port_monitor_ui81.form(s)+r73_ui.live_note()+'<div id="live-policy" data-endpoint="/api/ports">'+port_monitor_ui81.page(port_monitor_ui81.load())+'</div>'
                 return self.send(200,layout(PAGES[self.path],b+'<script src="/assets/port_speed81.js" defer></script>',s))
             if self.path=='/api/live':
                 return self.send(200,json.dumps(r73_ui.load(),separators=(',',':')).encode(),content_type='application/json; charset=utf-8')
@@ -233,6 +233,18 @@ def handler(store,host,proxy_token,direct_host=None):
                 t=store.session(d['username']);return self.send(303,cookie='__Host-genius='+t+'; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=3600',location='/')
             s=self.session()
             if not s or not hmac.compare_digest(d.get('csrf','').encode(),s[1].encode()):return self.send(403)
+            if self.path=='/port-add':
+                if not s[2]:return self.send(403)
+                if set(d)!={'csrf','ports','confirm'} or d['confirm']!='yes':return self.send(400)
+                try:
+                    added,skipped=port_monitor_ui81.append(d['ports'])
+                    notice=('Added '+', '.join(map(str,added))+'; automatic routing sync pending.' if added else 'No new ports. All submitted ports already exist.')
+                    if added and skipped:notice+=' Existing ports skipped: '+', '.join(map(str,skipped))+'.'
+                    code=200
+                except (OSError,ValueError,KeyError):
+                    notice='No change: invalid/protected ports, capacity reached, or configuration requires review.';code=400
+                b=port_monitor_ui81.form(s,notice)+r73_ui.live_note()+'<div id="live-policy" data-endpoint="/api/ports">'+port_monitor_ui81.page(port_monitor_ui81.load())+'</div>'
+                return self.send(code,layout(PAGES['/port-monitoring'],b+'<script src="/assets/port_speed81.js" defer></script>',s))
             if self.path=='/logout' and set(d)=={'csrf'}:
                 store.logout(self.cookie('__Host-genius'));return self.send(303,cookie='__Host-genius=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0',location='/login')
             if self.path=='/admins':

@@ -16,7 +16,8 @@ DEST=Path('/opt/genius-r81-recovery')
 UNITS=Path('/etc/systemd/system')
 NAME='genius-r81-backup'
 HASHES={
-    'recovery_snapshot.py':'bacbd98bc41a9f2785bf8bc7e69aca908f29e7063920a9477d2451f2bc98932c',
+    'port_config81.py':'5539b369f97b94eb54a8973c3c5de01fac2d264cbbf14e3bda612e774682f451',
+    'recovery_snapshot.py':'b75c5f7e82a68e7312e9f9718fb7409711d303eadd6c4c735e31dfa7ad407f03',
     'recovery_cloud.py':'11ebd3b46dff9b44e03d1a1f2d4419ea08cb7245cdbb7b87b62671bdd756b8e8',
 }
 SERVICE='''[Unit]

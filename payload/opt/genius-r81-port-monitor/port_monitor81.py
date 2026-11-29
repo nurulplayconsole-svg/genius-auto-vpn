@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
 sys.path.insert(0, '/opt/genius-fast77')
-from r8125_port_policy import PORTS
+from port_config81 import PORTS,current_ports
 from r8125_port_gate import MARKS, TABLES, PORTSET, READY
 
 REPORT=Path('/var/lib/genius-r73-telemetry/ports81.json')
@@ -47,10 +47,10 @@ def run_read(args,consume,*,timeout=4,limit=MAX_DUMP):
         finally:
             if p.poll() is None:p.kill();p.wait()
 
-def zero():
-    return {str(p):{'tcp':0,'udp':0} for p in PORTS}
+def zero(configured=None):
+    return {str(p):{'tcp':0,'udp':0} for p in (current_ports() if configured is None else configured)}
 
-def flow(line,v):
+def flow(line,v,configured=None):
     parts=line.split()
     if not parts:return None
     # Extended conntrack output: original tuple precedes reply tuple.
@@ -71,11 +71,11 @@ def flow(line,v):
     if src not in ipaddress.IPv4Network('10.253.'+str(246 if v==7 else 247)+'.0/24'):
         raise ValueError('FLOW_SOURCE')
     p=int(vals['dport'])
-    if p not in PORTS:raise ValueError('FLOW_PORT')
+    if p not in (current_ports() if configured is None else configured):raise ValueError('FLOW_PORT')
     return str(p),proto
 
 def conn_counts(v):
-    counts=zero();pending=b''
+    configured=current_ports();counts=zero(configured);pending=b''
     def consume(data):
         nonlocal pending
         pending+=data
@@ -83,7 +83,7 @@ def conn_counts(v):
         if len(pending)>MAX_LINE:raise ValueError('FLOW_LINE_LIMIT')
         for line in lines:
             if len(line)>MAX_LINE:raise ValueError('FLOW_LINE_LIMIT')
-            item=flow(line.decode('ascii'),v)
+            item=flow(line.decode('ascii'),v,configured)
             if item:counts[item[0]][item[1]]+=1
     run_read(['conntrack','-L','-f','ipv4','-m',MARKS[v]+'/0xffffffff','-o','extended'],consume)
     if pending:consume(b'\n')
@@ -98,11 +98,11 @@ def set_elements(rows,table,name):
         if e.get('table')==table and e.get('name')==name:es.extend(e.get('elem',[]))
     return es
 
-def inspect_table(rows,v):
+def inspect_table(rows,v,include_ports=False):
     table=TABLES[v]
     es=set_elements(rows,table,PORTSET)
     vals=[x.get('elem',{}).get('val') if isinstance(x,dict) else x for x in es]
-    if len(vals)!=len(PORTS) or set(vals)!=set(PORTS):raise ValueError('PORTSET')
+    if any(type(x) is not int for x in vals) or len(vals)!=len(set(vals)) or not set(PORTS)<=set(vals)<=set(current_ports()):raise ValueError('PORTSET')
     ready=set_elements(rows,table,READY)
     leases=0
     for x in ready:
@@ -121,12 +121,25 @@ def inspect_table(rows,v):
         if len(found)!=1 or not isinstance(found[0],dict) or not all(number(found[0].get(k)) for k in ('packets','bytes')) or not number(rule.get('handle')):
             raise ValueError('COUNTER_FORMAT')
         counters[action]={**{k:found[0][k] for k in ('packets','bytes')},'handle':rule['handle']}
-    return leases,counters
+    return (leases,counters,sorted(vals)) if include_ports else (leases,counters)
 
 def table_sample(v):
     raw=bytearray()
     run_read(['nft','-j','-a','list','table','inet',TABLES[v]],raw.extend,limit=4*1024*1024)
-    return inspect_table(json.loads(raw)['nftables'],v)
+    return inspect_table(json.loads(raw)['nftables'],v,include_ports=True)
+
+def sync_readback(v,configured,ready):
+    p=Path('/var/lib/genius-auto-vpn-r55/status.json' if v==7 else '/var/lib/genius-l2tp-r70/routing71.json')
+    try:
+        with os.fdopen(os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'r') as f:
+            st=os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode&0o022 or st.st_size>1024*1024:return False
+            d=json.load(f)
+        return (d.get('port_configured_ports')==configured and d.get('port_policy_enabled') is True
+            and number(d.get('updated')) and 0<=time.time()-d['updated']<=900
+            and d.get('port_synced')==ready and d.get('port_review')==0
+            and d.get('status') in ('SYNCED','WAITING','PAUSED') and ready is not None)
+    except (OSError,ValueError,TypeError,KeyError):return False
 
 def marker():
     try:
@@ -145,15 +158,20 @@ def read_flows():
     return out
 
 def sample(previous=None,flows=None):
-    result={'schema':1,'updated':None,'enabled':None,'versions':{},'ports':list(PORTS)}
+    # Invalid persistent configuration is not reported as enabled.
+    try:configured=list(current_ports())
+    except (OSError,ValueError,KeyError):configured=list(PORTS)
+    result={'schema':1,'updated':None,'enabled':None,'versions':{},'ports':configured}
     try:result['enabled']=marker()
     except (OSError,ValueError):pass
     cache={}
     for v in (6,7):
         d={'ready':None,'counters':None,'flows':None,'out_bps':None,'back_bps':None,'counter_updated':None}
         try:
-            ready,counters=table_sample(v)
+            sampled=table_sample(v);ready,counters=sampled[:2]
+            d['effective_ports']=sampled[2] if len(sampled)==3 else list(PORTS)
             d['ready']=ready
+            d['router_sync']=d['effective_ports']==configured and sync_readback(v,configured,ready)
             ts=time.monotonic()
             old=(previous or {}).get(v)
             if old and .5<=ts-old[0]<=3.5:
@@ -172,6 +190,7 @@ def sample(previous=None,flows=None):
             stamp,counts=flows.get(v,(None,None))
             if stamp is not None and 0<=time.monotonic()-stamp<=FLOW_MAX_AGE:
                 d['flows']=counts
+        if d['flows'] is not None and set(d['flows'])!={str(p) for p in configured}:d['flows']=None
         result['versions'][str(v)]=d
     result['updated']=int(time.time())
     return result,cache

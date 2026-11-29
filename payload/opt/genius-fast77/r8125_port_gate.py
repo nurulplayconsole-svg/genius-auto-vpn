@@ -15,12 +15,12 @@ READY='r8125_ready'; PORTSET='r8125_ports'; BLOCK='r8125_protected'
 def need(ok,code):
     if not ok:raise ValueError(code)
 
-def gate(version,wan,endpoint,*,v6_ingress_anchor=None,managed_ingress=False):
+def gate(version,wan,endpoint,*,v6_ingress_anchor=None,managed_ingress=False,configured=None):
     need(version in TABLES,'VERSION')
     need(re.fullmatch(r'[A-Za-z0-9_.-]{1,15}',wan) and wan not in ('lo','g-auto-v7') and not wan.startswith('ppp'),'WAN')
     table='inet '+TABLES[version]; mark=MARKS[version]
     block=', '.join(map(str,exclusions(endpoint)))
-    ports=', '.join(map(str,PORTS))
+    ports=', '.join(map(str,PORTS if configured is None else configured))
     ready_type='ipv4_addr' if version==7 else 'ifname . ipv4_addr'
     lines=[f'add set {table} {READY} {{ type {ready_type}; flags timeout; }}',
         f'add set {table} {PORTSET} {{ type inet_service; elements = {{ {ports} }}; }}',

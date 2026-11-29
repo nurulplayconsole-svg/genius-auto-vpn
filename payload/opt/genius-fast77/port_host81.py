@@ -7,6 +7,7 @@ ready set is mutable after exact structural and static-element attestation.
 import copy,ipaddress,json,os,re,secrets,stat,tempfile
 from pathlib import Path
 from r8125_port_gate import gate,TABLES,READY,PORTSET,BLOCK
+from port_config81 import current_ports,PORTS
 
 RUN=Path('/run/genius-r8125-host')
 ENABLED=Path('/etc/genius-r81/port-policy-enabled')
@@ -57,7 +58,7 @@ def read_state(v):
     with os.fdopen(fd) as f:
         s=os.fstat(f.fileno());need(stat.S_ISREG(s.st_mode) and s.st_uid==os.geteuid() and not s.st_mode&0o077 and s.st_size<2_000_000,'PORT_HOST_STATE')
         d=json.load(f)
-    need(d.get('version')==v and set(d)=={'version','expected','confirmed'},'PORT_HOST_JOURNAL')
+    need(d.get('version')==v and set(d) in ({'version','expected','confirmed'},{'version','expected','confirmed','previous'}),'PORT_HOST_JOURNAL')
     return d
 def save_state(v,d):
     RUN.mkdir(mode=0o700,exist_ok=True)
@@ -71,9 +72,45 @@ def project(v,rows):
     base,ext=split(rows)
     if ext:
         check_count(ext,v);d=read_state(v)
-        need(d and canonical(ext)==d['expected'],'PORT_HOST_UNOWNED_OR_DRIFT')
-        if d.get('confirmed') is not None:need(canonical(ext,True)==d['confirmed'],'PORT_HOST_HANDLE_DRIFT')
+        need(d is not None,'PORT_HOST_UNOWNED_OR_DRIFT')
+        matched=matching_state(d,ext)
+        need(matched is not None,'PORT_HOST_UNOWNED_OR_DRIFT')
     return base
+def matching_state(d,ext):
+    for candidate in (d,d.get('previous')):
+        if candidate is not None and canonical(ext)==candidate['expected'] and (
+            candidate['confirmed'] is None or canonical(ext,True)==candidate['confirmed']):
+            return candidate
+    return None
+def configured_projection(projection,ports=None):
+    """Only plain inet_service elements may change; all other structure exact."""
+    copy_=copy.deepcopy(projection)
+    matched=[]
+    for key,items in copy_:
+        if key in (['set',PORTSET],['element',PORTSET]):
+            for item in items:
+                if 'elem' in item:matched.append(item)
+    need(len(matched)==1,'PORT_SET_PROJECTION')
+    elem=matched[0]['elem']
+    need(isinstance(elem,list) and all(type(x) is int and 1<=x<=65535 for x in elem)
+         and len(set(elem))==len(elem) and set(PORTS)<=set(elem),'PORT_SET_ELEMENTS')
+    if ports is None:return set(elem)
+    matched[0]['elem']=sorted(ports,key=lambda x:json.dumps(x,sort_keys=True))
+    return copy_
+def expand(v,fast,d,ext,wanted):
+    old=configured_projection(d['expected'])
+    need(old<=set(wanted),'PORT_CONFIG_NOT_APPEND_ONLY')
+    if old==set(wanted):return
+    need(d['confirmed'] is not None,'PORT_HOST_UNCONFIRMED')
+    target={'version':v,'expected':configured_projection(d['expected'],wanted),
+            'confirmed':configured_projection(d['confirmed'],wanted)}
+    # Both exact projections are recoverable if interrupted between nft and fsync.
+    target['previous']={k:d[k] for k in ('version','expected','confirmed')}
+    save_state(v,target)
+    fast.apply(f'add element inet {TABLES[v]} {PORTSET} {{ '+', '.join(map(str,sorted(set(wanted)-old)))+' }\n')
+    _,actual=split(fast.rows(v))
+    need(matching_state(target,actual) is target,'PORT_EXPANSION_READBACK')
+    target.pop('previous');save_state(v,target)
 def present(v,rows):
     project(v,rows)
     return bool(split(rows)[1])
@@ -87,14 +124,14 @@ def base_reference(v):
     return (f'add table {t}\n'+''.join(f'add set {t} {n} {{ type {ty}; }}\n' for n,ty in names)
             +f'add chain {t} forward {{ type filter hook forward priority -40; policy accept; }}\n'
             +f'add chain {t} {nat} {{ type nat hook postrouting priority 95; policy accept; }}\n')
-def extension(v):
-    return gate(v,WAN,ENDPOINT,managed_ingress=True)
-def reference(v,fast):
+def extension(v,configured=None):
+    return gate(v,WAN,ENDPOINT,managed_ingress=True,configured=configured)
+def reference(v,fast,configured=None):
     ns='r8125-ref-'+secrets.token_hex(5)
     fast.cmd('ip','netns','add',ns)
     try:
         def ex(*a,stdin=None):return fast.cmd('ip','netns','exec',ns,*a,stdin=stdin)
-        text=base_reference(v)+extension(v)
+        text=base_reference(v)+extension(v,configured)
         ex('/usr/sbin/nft','-c','-f','-',stdin=text)
         ex('/usr/sbin/nft','-f','-',stdin=text)
         rows=json.loads(ex('/usr/sbin/nft','-j','-s','list','table','inet',TABLES[v]))['nftables']
@@ -102,23 +139,34 @@ def reference(v,fast):
         return canonical(ext)
     finally:fast.cmd('ip','netns','del',ns)
 def ensure(v,fast):
+    wanted=current_ports()
     with fast.lock():
         rs=fast.rows(v)
         if present(v,rs):
             d=read_state(v)
+            ext=split(rs)[1]
+            if 'previous' in d:
+                match=matching_state(d,ext)
+                need(match is not None,'PORT_EXPANSION_RECOVERY')
+                d={k:match[k] for k in ('version','expected','confirmed')};save_state(v,d)
             if d['confirmed'] is None:
                 # Only an exact atomic create with EMPTY timed admission can
                 # recover an unconfirmed journal after an interrupted install.
                 need(not elements(v,fast),'PORT_HOST_AMBIGUOUS_ADMISSION')
                 d['confirmed']=canonical(split(rs)[1],True);save_state(v,d)
-            return
+            expand(v,fast,d,ext,wanted)
+            return wanted
         if v==6:fast.remove(v) # old ingress fence denies non-feed traffic
-        expected=reference(v,fast)
+        expected=reference(v,fast,wanted)
         d={'version':v,'expected':expected,'confirmed':None};save_state(v,d)
-        fast.apply(extension(v))
+        fast.apply(extension(v,wanted))
         rs=fast.rows(v);need(present(v,rs),'PORT_HOST_CREATE')
         need(not elements(v,fast),'PORT_HOST_CREATE_ARMED')
         d['confirmed']=canonical(split(rs)[1],True);save_state(v,d)
+        return wanted
+def matched_config(configured):
+    try:return list(configured) if configured is not None and tuple(configured)==current_ports() else None
+    except (OSError,ValueError,KeyError):return None
 def elements(v,fast):
     rs=json.loads(fast.nft('-j','list','set','inet',TABLES[v],READY))['nftables']
     ss=[r['set'] for r in rs if r.get('set',{}).get('name')==READY]

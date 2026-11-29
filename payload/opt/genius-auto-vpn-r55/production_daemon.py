@@ -101,10 +101,10 @@ def tick(host):
     # Both new admissions surfaces converge to the same authoritative union.
     # Host withdrawal is committed first; old established flows remain allowed.
     host.replace([p['ip'] for p in peers],[p['ip'] for p in enabled],targets)
-    port_enabled=False
+    port_enabled=False;port_cycle_ports=None
     try:
         if ports.enabled():
-            ports.ensure(7,portfast)
+            port_cycle_ports=ports.ensure(7,portfast)
             # A reallocated address must not inherit a former binding's lease.
             prev_path=RUN/'port-bindings.json'
             try:prev=json.loads(prev_path.read_text())
@@ -135,7 +135,7 @@ def tick(host):
         except Exception as exc:
             port_good=set();emit('R8125_V7_HOST_REVIEW='+type(exc).__name__)
     summary={'updated':int(time.time()),'prefixes':len(targets),'feed_age_seconds':age,'revision':revision,'enrolled_managed':len(peers),'ready':len(ready),'synced':len(good),'waiting':len(peers)-len(ready),'review':len(ready)-len(passed),'paused':sum(p['paused'] for p in peers),'retirement_requested':sum(p.get('retire',False) for p in peers),'draining':sum(max(0,r.get('draining',0)) for r in report if r.get('ok') is True),'unknown_drain':sum(r.get('draining')==-1 for r in report),'status':'REVIEW' if len(passed)!=len(ready) else ('WAITING' if not ready else ('SYNCED' if enabled else 'PAUSED'))}
-    summary.update(port_policy_enabled=port_enabled,port_synced=len(port_good),port_review=len(enabled)-len(port_good) if port_enabled else 0,port_review_reasons=sorted({r.get('port_review') for r in report if isinstance(r.get('port_review'),str)}))
+    summary.update(port_configured_ports=ports.matched_config(port_cycle_ports),port_policy_enabled=port_enabled,port_synced=len(port_good),port_review=len(enabled)-len(port_good) if port_enabled else 0,port_review_reasons=sorted({r.get('port_review') for r in report if isinstance(r.get('port_review'),str)}))
     atomic(STATE/'status.json',summary)
     emit('R55_STATUS='+json.dumps(summary,separators=(',',':')))
     # Reporting errors never invalidate or interrupt an accepted routing tick.

@@ -3,7 +3,7 @@ import json,os,stat,time,html
 from pathlib import Path
 import r73_ui as ui
 REPORT=Path('/var/lib/genius-r73-telemetry/ports81.json')
-PORTS=(88, 434, 3478, 3479, 3480, 3482, 3484, 3544, 4244, 5060, 5061, 5064, 5190, 5222, 5223, 5228, 5229, 5230, 5242, 5246, 5247, 5282, 5349, 5552, 6587, 7777, 8191, 8199, 8222, 8443, 8883, 9344, 9665, 9785, 27526, 34784, 35393, 35574, 36535, 40002, 40003, 40005, 40007, 40008, 40012, 40317, 41107, 41260, 41285, 43984, 45395, 46416, 47811, 48157, 49207, 49984, 50318, 50927, 51727, 53297, 54005, 54106, 55607, 56110, 57604, 57915, 59234, 60198, 60312, 62334, 63339)
+from port_config81 import PORTS,current_ports,append,BLOCKED,MAX_EXTRA
 ACTIONS=('NEW','OUT','BACK','NAT')
 def integer(x):return type(x) is int and 0<=x<=2**64-1
 def load():
@@ -12,7 +12,7 @@ def load():
             st=os.fstat(f.fileno())
             if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode&0o027 or st.st_size>65536:raise ValueError('FILE')
             d=json.load(f)
-        if d['schema']!=1 or not integer(d['updated']) or not 0<=time.time()-d['updated']<=40 or d['ports']!=list(PORTS):raise ValueError('SCHEMA')
+        if d['schema']!=1 or not integer(d['updated']) or not 0<=time.time()-d['updated']<=40 or not isinstance(d['ports'],list) or not set(PORTS)<=set(d['ports'])<=set(current_ports()) or d['ports']!=sorted(set(d['ports'])):raise ValueError('SCHEMA')
         if d['enabled'] is not None and type(d['enabled']) is not bool:raise ValueError('MARKER')
         if set(d['versions'])!={'6','7'}:raise ValueError('VERSIONS')
         for v in d['versions'].values():
@@ -21,7 +21,7 @@ def load():
             if v['ready'] is not None and v['ready']>150:raise ValueError('READY')
             f=v['flows']
             if f is not None:
-                if set(f)!={str(p) for p in PORTS}:raise ValueError('PORTS')
+                if set(f)!={str(p) for p in d['ports']}:raise ValueError('PORTS')
                 if any(set(x)!={'tcp','udp'} or not all(integer(q) for q in x.values()) for x in f.values()):raise ValueError('FLOWS')
             c=v['counters']
             if c is not None:
@@ -57,13 +57,19 @@ def speed_snapshot(d):
     status=('Live · '+time.strftime('%H:%M:%S',time.gmtime(min(stamps)))+' UTC') if live else 'Waiting for live speed sample'
     return {'up':ui.fps(up),'down':ui.fps(down),'outbytes':volume('OUT'),'backbytes':volume('BACK'),'status':status,'live':live}
 
+def form(s,notice=''):
+    if not s[2]:return ''
+    msg='<p role="status">'+html.escape(notice)+'</p>' if notice else ''
+    return '<section><h3>Add VPN destination ports</h3><p>TCP + UDP · all eligible managed routers, including future routers. Existing ports are skipped automatically. New ports sync on the routing cycle. A router may briefly reconverge its port policy.</p>'+msg+'<form method="post" action="/port-add"><input type="hidden" name="csrf" value="'+html.escape(s[1],quote=True)+'"><label>Port numbers (comma separated)<input name="ports" maxlength="2048" required placeholder="12345, 23456"></label><label><input type="checkbox" name="confirm" value="yes" required> Route all matching destination-port traffic, regardless of app</label><button type="submit">Add ports</button></form><p class="footnote">Protected infrastructure ports are not accepted. Up to '+str(MAX_EXTRA)+' additional unique ports.</p></section>'
 def page(d):
+    try:configured=current_ports()
+    except (OSError,ValueError,KeyError):return '<section class="warn">Port configuration requires review.</section>'
     v6=d['versions'].get('6',{});v7=d['versions'].get('7',{})
     flows6=sumflows(v6);flows7=sumflows(v7)
     ready=total(v6.get('ready'),v7.get('ready'))
     full=d.get('updated') is not None and all(v.get('flows') is not None and v.get('counters') is not None for v in (v6,v7))
     state='Enabled' if d.get('enabled') is True else 'Disabled' if d.get('enabled') is False else 'Unknown'
-    b='<div class="tiles metrics">'+ui.metric('CONFIGURED PORTS','port-count',str(len(PORTS)),'IPv4 · TCP + UDP')+ui.metric('READY ROUTER LEASES','port-ready',fmt(ready),'v6 + v7 · host gate')+ui.metric('TRACKED CONNECTIONS','port-flows',fmt(total(flows6,flows7)),'Port-policy marks only')+ui.metric('PORT POLICY','port-enabled',state,'Read-only monitoring')+'</div>'
+    b='<div class="tiles metrics">'+ui.metric('CONFIGURED PORTS','port-count',str(len(configured)),'IPv4 · TCP + UDP')+ui.metric('READY ROUTER LEASES','port-ready',fmt(ready),'v6 + v7 · host gate')+ui.metric('TRACKED CONNECTIONS','port-flows',fmt(total(flows6,flows7)),'Port-policy marks only')+ui.metric('PORT POLICY','port-enabled',state,'Automatic routing sync')+'</div>'
     sp=speed_snapshot(d)
     b+='<section><div class="section-head"><div><h3>Port-policy traffic</h3><p>Live samples of the existing forwarding counters. Upload = router to internet; download = replies to router.</p></div><span id="port-speed-live" class="badge '+('good' if sp['live'] else 'neutral')+'">'+html.escape(sp['status'])+'</span></div><div class="tiles metrics">' 
     b+=ui.metric('UPLOAD SPEED','port-up',sp['up'],'1-second sampling','upload')
@@ -77,10 +83,14 @@ def page(d):
     b+='</tbody></table></div><p class="footnote">Totals reset if the owned kernel rules are recreated. A dash means unavailable, not zero.</p></section>'
     if not full:b+='<p class="warn">Port telemetry incomplete or stale. Missing values are not zero.</p>'
     if d.get('updated') is not None:b+='<p><small>Sample UTC: '+time.strftime('%H:%M:%S',time.gmtime(d['updated']))+' · refreshes automatically</small></p>'
-    b+='<section><div class="section-head"><div><h3>Destination port activity</h3><p>All '+str(len(PORTS))+' configured ports · tracked TCP/UDP connections · 10-second sampling</p></div><input class="search" data-filter="ports-live" placeholder="Search ports…" aria-label="Search ports"></div><div class="tablewrap"><table><thead><tr><th>Port</th><th>Policy</th><th>v6 TCP</th><th>v6 UDP</th><th>v7 TCP</th><th>v7 UDP</th><th>Total TCP</th><th>Total UDP</th><th>Activity</th></tr></thead><tbody id="ports-live">'
-    for p in PORTS:
+    b+='<section><div class="section-head"><div><h3>Destination port activity</h3><p>All '+str(len(configured))+' configured ports · tracked TCP/UDP connections · 10-second sampling</p></div><input class="search" data-filter="ports-live" placeholder="Search ports…" aria-label="Search ports"></div><div class="tablewrap"><table><thead><tr><th>Port</th><th>Policy</th><th>v6 TCP</th><th>v6 UDP</th><th>v7 TCP</th><th>v7 UDP</th><th>Total TCP</th><th>Total UDP</th><th>Activity</th></tr></thead><tbody id="ports-live">'
+    for p in configured:
         a,b1,c,e=(count(v6,p,'tcp'),count(v6,p,'udp'),count(v7,p,'tcp'),count(v7,p,'udp'))
         tcp,udp=total(a,c),total(b1,e);n=total(tcp,udp)
-        status=badge('Unknown') if n is None else badge('Tracked','good') if n else badge('Idle')
+        if p not in PORTS and not all(p in v.get('effective_ports',[]) for v in (v6,v7)):
+            status=badge('Awaiting host sync')
+        elif p not in PORTS and not all(v.get('router_sync') is True and d.get('ports')==list(configured) for v in (v6,v7)):
+            status=badge('Awaiting router sync')
+        else:status=badge('Synced · no recent sample') if p not in PORTS and n is None else badge('Unknown') if n is None else badge('Tracked','good') if n else badge('Idle · synced','good') if p not in PORTS else badge('Idle')
         b+='<tr><td><b>'+str(p)+'</b></td><td>'+badge('TCP + UDP')+'</td>'+''.join(cell(fmt(x)) for x in (a,b1,c,e,tcp,udp))+'<td>'+status+'</td></tr>'
     return b+'</tbody></table></div><p class="footnote">Tracked entries may remain during connection expiry or lease withdrawal. These are not concurrent calls, not per-port lifetime byte totals, and do not prove app identity. Traffic admitted by the original IP-prefix policy is not included here. No destination IPs are saved or displayed.</p></section>'
