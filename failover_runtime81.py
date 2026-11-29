@@ -108,7 +108,12 @@ def wide_exchange(s,w,deadline,api):
     raise ValueError('FAILOVER_ROW_LIMIT')
 
 def words(k,op,f):
-    return [PATHS[k]+op]+['='+a+'='+('yes' if b=='true' else 'no' if b=='false' else b) for a,b in f.items()]
+    # Store.save serializes with sort_keys=True. Validate the same command
+    # regardless of the in-memory ordering of its field dictionary.
+    # Keep the optional place-before anchor last for the exact permit check.
+    keys=sorted(a for a in f if a!='place-before')
+    if 'place-before' in f:keys.append('place-before')
+    return [PATHS[k]+op]+['='+a+'='+('yes' if f[a]=='true' else 'no' if f[a]=='false' else f[a]) for a in keys]
 
 def permit(j,w):
     p=state(j)
