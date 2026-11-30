@@ -14,14 +14,15 @@ from source_wgcf_packet_lab81 import safe_profile, resolve4
 from source_failover_probe81 import v7, route_ok
 import port_config81
 HERE=Path(__file__).resolve().parent
-MODE='BOUNDED_LAN_WARP_PILOT'
+LEGACY_MODE='BOUNDED_LAN_WARP_PILOT'
+MODE='BOUNDED_LAN_WARP_PILOT_V2'
 MARKER='RESULT=R81_OPSS_BOUNDED_LAN_WARP_PILOT_COMPLETE'
 AL=policy.AL
 TTL=60
 
 def emit(k,d):print('R81_DDOS_LAN_PILOT_'+k+'='+json.dumps(d,sort_keys=True),flush=True)
 
-def plan(tag,*args):
+def legacy_plan(tag,*args):
     items=s.plan(tag,*args);w=tag+'w';dev,src,target=args[-3:]
     for a in items:
         if a['label'] in ('guard','mark','nat'):
@@ -41,8 +42,29 @@ def plan(tag,*args):
     add('return-counter',action='passthrough',**{'in-interface':w,'out-interface':dev,'src-address':target+'/32','dst-address':src,'protocol':'tcp','src-port':'443','connection-state':'established'})
     return items
 
+def plan(tag,*args):
+    # A private chain positively identifies permitted replies, then drops
+    # everything else. No multi-state negation, accept, or broad bypass.
+    # RETURN resumes the customer's existing forward chain.
+    items=[a for a in legacy_plan(tag,*args) if a['label'] not in
+           ('drop-warp-new','drop-warp-other-lan','drop-warp-other-net','return-counter')]
+    w=tag+'w';dev,src,target=args[-3:];chain=tag+'r'
+    def add(label,**f):
+        items.append(dict(label=label,path=c.FILTER,match=dict(f,comment=tag+'-'+label),id=None,attempted=False))
+    add('return-drop',chain=chain,action='drop')
+    add('return-counter',chain=chain,action='return',**{'in-interface':w,'out-interface':dev,
+        'src-address':target+'/32','dst-address':src,'protocol':'tcp','src-port':'443','connection-state':'established'})
+    add('return-jump',chain='forward',action='jump',**{'in-interface':w,'jump-target':chain})
+    return items
+
+def shape(j):
+    mode=j.get('route_mode')
+    need(mode in (MODE,LEGACY_MODE),'LAN_PILOT_MODE')
+    return (legacy_plan if mode==LEGACY_MODE else plan),mode
+
 def validate(j,binding):
-    items=s.validate(j,binding,plan,MODE)
+    planner,mode=shape(j)
+    items=s.validate(j,binding,planner,mode)
     need(type(j.get('lease_attempted')) is bool and type(j.get('admitted')) is bool,'LEASE_JOURNAL')
     need(j.get('lease_id') is None or OID.fullmatch(j['lease_id']),'LEASE_ID')
     need(not j['admitted'] or j['lease_attempted'],'LEASE_JOURNAL')
@@ -177,9 +199,30 @@ def dynamic_safe(rs,r,chain,by,source_proven):
         return bool(source_proven and action=='masquerade' and not any(r.get(k) not in (None,'') for k in ('to-addresses','to-ports')))
     return False
 
+def private_chain_absent(reader,tag):
+    chain=tag+'r'
+    need(not any(r.get('chain')==chain or r.get('jump-target')==chain
+                 for r in c.rules(reader,c.FILTER)),'PRIVATE_RETURN_CHAIN_COLLISION')
+
+def private_chain_proof(reader,j,disabled):
+    if j['route_mode']==LEGACY_MODE:return True
+    by={a['label']:a for a in j['items']}
+    chain=j['tag']+'r';rs=c.rules(reader,c.FILTER)
+    members=[r for r in rs if r.get('chain')==chain]
+    jumps=[r for r in rs if r.get('jump-target')==chain]
+    wanted=[by['return-counter'],by['return-drop']]
+    need([r.get('.id') for r in members]==[a['id'] for a in wanted] and
+         [r.get('.id') for r in jumps]==[by['return-jump']['id']],'PRIVATE_RETURN_CHAIN_IDENTITY')
+    for a,r in zip(wanted+[by['return-jump']],members+jumps):
+        need(a['attempted'] and a['id'] and not p.switch_set(r,'dynamic') and
+             c.disabled_flag(r)[0] is disabled,'PRIVATE_RETURN_CHAIN_STATE')
+        checked(reader,a,disabled)
+    return True
+
 def active_order(reader,j,staged=False,early_only=False):
     by={a['label']:a for a in j['items']}
     need(c.foreign(reader,j['items'])==j['foreign_order'],'FOREIGN_ORDER_CHANGED')
+    private_chain_proof(reader,j,False)
     source=not staged and sole_source(reader,by)
     for menu,chain,owned in c.fence_groups(j['items']):
         if early_only and (menu==c.NAT or (menu==c.MANGLE and chain=='prerouting')):continue
@@ -290,8 +333,9 @@ def cleanup(j,journal,binding,reader,call):
     else:need(not lease_rows(reader,j),'LEASE_UNOWNED')
     # Disable route selection first; keep ingress/forward fences until
     # the tunnel is disabled. All resources remain exact-journal owned.
-    labels=['mark','route','peer','warp','address','blackhole','nat','guard','input-guard','output-fence','mark-egress-guard','drop-warp-new','drop-warp-other-lan','drop-warp-other-net','drop-warp-unleased','return-counter']
+    labels=['mark','route','peer','warp','address','blackhole','nat','guard','input-guard','output-fence','mark-egress-guard','drop-warp-unleased','return-jump','return-counter','return-drop','drop-warp-new','drop-warp-other-lan','drop-warp-other-net']
     for label in labels:
+        if label not in by:continue
         a=by[label]
         if a['attempted']:
             r=s.row(reader,a)
@@ -302,14 +346,15 @@ def cleanup(j,journal,binding,reader,call):
     # The base stage verifier is deliberately strict about negated
     # addresses, so remove that single exact disabled owned entry here
     # then retain its journal intent until the common cleanup confirms it.
-    a=by['drop-warp-other-net']
-    if a['attempted']:
+    a=by.get('drop-warp-other-net')
+    if a and a['attempted']:
         r=s.row(reader,a)
         if r:
             checked(reader,a,True);call(p.cmd(a['path'],'remove',{'.id':r['.id']}))
             need(s.row(reader,a) is None,'CLEANUP_READBACK')
         a['attempted']=False;journal.save(j)
-    s.cleanup(j,journal,binding,reader,call,plan,MODE)
+    planner,mode=shape(j)
+    s.cleanup(j,journal,binding,reader,call,planner,mode)
     emit('CLEANUP',{'remaining':0,'lease_remaining':0,'foreign_static_order_unchanged':True})
 
 def job(version,peer,binding,base,reader,call):
@@ -317,7 +362,7 @@ def job(version,peer,binding,base,reader,call):
     journal=Journal(base.path.with_name('r81-warp-router-pilot.json'))
     old=journal.load()
     if old:
-        if old.get('route_mode')==MODE:cleanup(old,journal,binding,reader,call)
+        if old.get('route_mode') in (MODE,LEGACY_MODE):cleanup(old,journal,binding,reader,call)
         else:s.cleanup(old,journal,binding,reader,call)
         emit('RECOVERY_ONLY',True);return False
     data=json.loads((HERE/'lan-pilot.json').read_text())
@@ -334,6 +379,7 @@ def job(version,peer,binding,base,reader,call):
     items=plan(tag,*args);by={a['label']:a for a in items};baseline=c.foreign(reader,items)
     j=dict(schema=1,route_mode=MODE,peer=peer,binding=binding,tag=tag,args=args,items=items,foreign_order=baseline,lease_attempted=False,lease_id=None,admitted=False)
     validate(j,binding);need(not any(s.row(reader,a) for a in items) and not lease_rows(reader,j),'OBJECT_COLLISION')
+    private_chain_absent(reader,tag)
     journal.save(j);good=False;step='ADD';interrupted=False
     emit('PLAN',{'router':'OPSS','host':c.HOST,'objects':len(items),'tcp443_exact_ipv4':True,'ttl_seconds':TTL,'permanent':False})
     try:
@@ -341,6 +387,8 @@ def job(version,peer,binding,base,reader,call):
             step='ADD_'+a['label'];f=s.add_fields(a,private,reader)
             a['attempted']=True;journal.save(j);call(p.cmd(a['path'],'add',f))
             r=checked(reader,a,None if a['path']==c.TABLE else True);a['id']=r['.id'];journal.save(j)
+        step='DISABLED_RETURN_CHAIN'
+        private_chain_proof(reader,j,True)
         step='LEASE_PRETEST_GRANT'
         # Prove RouterOS dynamic expiry with all traffic rules disabled.
         grant(j,journal,reader,call,8)
@@ -356,9 +404,11 @@ def job(version,peer,binding,base,reader,call):
         need(route_paths(reader,endpoint,target)==main,'MAIN_PATH_DRIFT')
         emit('WG_BOOTSTRAP',{'interface_running':True,'peer_disabled':True,'address_disabled':True,
             'routes_disabled':True,'mark_disabled':True,'lease_absent':True,'customer_admission':False})
-        for label in ('input-guard','output-fence','drop-warp-new','drop-warp-other-lan',
-                      'drop-warp-other-net','drop-warp-unleased','return-counter','guard','mark-egress-guard'):
+        for label in ('input-guard','output-fence','return-drop','return-counter','return-jump',
+                      'drop-warp-unleased','guard','mark-egress-guard'):
             step='ARM_'+label.upper().replace('-','_')
+            if label=='return-jump':
+                checked(reader,by['return-drop'],False);checked(reader,by['return-counter'],False)
             toggle(j,journal,reader,call,by[label],False)
         step='EARLY_FENCE_ORDER'
         need(not lease_rows(reader,j),'PREMATURE_LEASE');active_order(reader,j,staged=True,early_only=True)
@@ -373,7 +423,7 @@ def job(version,peer,binding,base,reader,call):
             toggle(j,journal,reader,call,by[label],False)
         step='ARMED_FENCE_ORDER'
         need(not lease_rows(reader,j),'PREMATURE_LEASE');active_order(reader,j)
-        emit('FENCE_STAGE',{'active_order_proven':True,'customer_admission':False,'nat_sole_source_proven':True})
+        emit('FENCE_STAGE',{'active_order_proven':True,'customer_admission':False,'nat_sole_source_proven':True,'private_return_chain_proven':True})
         # No peer or route admission until all fences, including NAT, are
         # independently proven active. Lease remains empty.
         for label in ('route','peer'):
