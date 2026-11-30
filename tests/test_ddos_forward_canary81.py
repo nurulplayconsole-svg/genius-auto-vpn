@@ -329,4 +329,70 @@ class TestCanary(unittest.TestCase):
         self.assertEqual(self.by['early-test-input']['match']['chain'],'input')
         self.assertEqual(self.by['early-warp-input']['match']['chain'],'input')
         self.assertFalse(any(x['match'].get('action')=='accept' for x in self.items if x['label'].startswith('early-')))
+    def test_outage_toggle_exact_owned_journal(self):
+        for label in ('route','peer'):
+            a=self.by[label];a.update(id='*A',attempted=True)
+            j={'items':self.items};journal=Mock();call=Mock()
+            before=dict(a['match'],**{'.id':'*A','disabled':'false'})
+            after=dict(before,disabled='true')
+            def mutate(words):
+                self.assertEqual(words,[a['path']+'set','=.id=*A','=disabled=yes'])
+                self.assertEqual(j['outage_intent'],{'label':label,'disabled':True})
+                journal.save.assert_called_once_with(j)
+            call.side_effect=mutate
+            with patch.object(m,'fieldrow',side_effect=[before,after]):
+                m.owned_toggle(None,call,j,journal,a,True)
+            self.assertNotIn('outage_intent',j);self.assertEqual(journal.save.call_count,2)
+            call=Mock();journal=Mock()
+            with patch.object(m,'fieldrow',side_effect=[after,before]):
+                m.owned_toggle(None,call,j,journal,a,False)
+            self.assertEqual(call.call_args[0][0],[a['path']+'set','=.id=*A','=disabled=no'])
+    def test_outage_toggle_wrong_state_no_mutation(self):
+        a=self.by['route'];a.update(id='*A',attempted=True)
+        for row in (dict(a['match'],**{'.id':'*B','disabled':'false'}),dict(a['match'],**{'.id':'*A','disabled':'true'}),dict(a['match'],**{'.id':'*A'})):
+            call=Mock();journal=Mock()
+            with patch.object(m,'fieldrow',return_value=row),patch.object(m,'emit'):
+                with self.assertRaises(ValueError):m.owned_toggle(None,call,{'items':self.items},journal,a,True)
+            call.assert_not_called();journal.save.assert_not_called()
+    def test_outage_toggle_never_foreign_or_nonroute(self):
+        a=self.by['warp'];a.update(id='*A',attempted=True)
+        for item in (a,dict(self.by['peer'],id='*A',attempted=True),dict(self.by['route'],id='*A',attempted=True)):
+            with patch.object(m,'check') as check:
+                call=Mock()
+                with self.assertRaisesRegex(ValueError,'OUTAGE_TOGGLE_SCOPE'):m.owned_toggle(None,call,{'items':self.items},Mock(),item,True)
+                call.assert_not_called();check.assert_not_called()
+    def test_outage_toggle_uncertain_retains_intent(self):
+        a=self.by['route'];a.update(id='*A',attempted=True)
+        j={'items':self.items}
+        row=dict(a['match'],**{'.id':'*A','disabled':'false'})
+        with patch.object(m,'fieldrow',return_value=row):
+            with self.assertRaises(TimeoutError):m.owned_toggle(None,Mock(side_effect=TimeoutError),j,Mock(),a,True)
+        self.assertEqual(j['outage_intent'],{'label':'route','disabled':True})
+    def phase(self,expected_mode,delta,**overrides):
+        mode=expected_mode
+        up=mode in ('UP','RECOVERED')
+        result=dict(mode=mode,sent=4,received=3 if up else 0,tls=up,returncode=0 if up else 28)
+        result.update(overrides)
+        before=[100]*6;after=[a+b for a,b in zip(before,delta)]
+        with patch.object(m,'emit'):
+            return m.phase_evidence(mode,result,before,after)
+    def test_phase_positive_recovery_requires_actual_byte_and_packet_counters(self):
+        for mode in ('UP','RECOVERED'):
+            self.assertEqual(self.phase(mode,[40,50,4,4,3,0])['warp_rx_delta'],40)
+            for delta in ([0,50,4,4,3,0],[40,50,0,4,3,0],[40,50,4,0,3,0],[40,50,4,4,0,0]):
+                with self.assertRaises(ValueError):self.phase(mode,delta)
+            with self.assertRaises(ValueError):self.phase(mode,[40,50,4,4,3,0],tls=False)
+    def test_phase_route_down_attributed_no_send_or_return(self):
+        for drops in (0,4):
+            self.assertEqual(self.phase('ROUTE_DOWN',[0,0,4,0,0,drops])['forward_drop_packets'],drops)
+        for delta in ([0,0,0,0,0,0],[0,0,4,1,0,4],[0,0,4,0,1,4],[0,0,4,0,0,-1]):
+            with self.assertRaises(ValueError):self.phase('ROUTE_DOWN',delta)
+    def test_phase_peer_down_requires_actual_wg_direction(self):
+        self.assertEqual(self.phase('PEER_DOWN',[-100,-100,4,4,0,0])['forward_send_packets'],4)
+        for delta in ([0,0,4,0,0,0],[0,0,4,4,1,0]):
+            with self.assertRaises(ValueError):self.phase('PEER_DOWN',delta)
+    def test_negative_phase_rejects_tls_return_wrong_error_no_traffic(self):
+        for mode,delta in (('ROUTE_DOWN',[0,0,4,0,0,4]),('PEER_DOWN',[0,0,4,4,0,0])):
+            for overrides in ({'tls':True},{'received':1},{'returncode':60},{'returncode':0},{'sent':0},{'mode':'UP'}):
+                with self.assertRaises(ValueError):self.phase(mode,delta,**overrides)
 if __name__=='__main__':unittest.main()
