@@ -1,4 +1,4 @@
-import base64, copy, json, os, tempfile, unittest
+import base64, copy, io, ipaddress, json, os, sys, tempfile, types, unittest
 from pathlib import Path
 from contextlib import ExitStack
 from unittest.mock import Mock,patch
@@ -226,6 +226,7 @@ class TestLanPilot(unittest.TestCase):
             stack.enter_context(patch.object(m,'active_order',return_value=True))
             stack.enter_context(patch.object(m,'route_proof',return_value=True))
             stack.enter_context(patch.object(m,'current_candidate',return_value=True))
+            stack.enter_context(patch.object(m,'current_host_policy',return_value=True))
             stack.enter_context(patch.object(m,'no_existing_candidate',return_value=True))
             stack.enter_context(patch.object(m.p,'fresh_peer',return_value=True))
             stack.enter_context(patch.object(m,'counters',side_effect=[{'mark':0,'guard':0,'nat':0,'return-counter':0},{'mark':4,'guard':0,'nat':1,'return-counter':3}]))
@@ -423,7 +424,7 @@ class TestLanPilot(unittest.TestCase):
             self.assertIsNone(api.sock)
             emit.assert_called_once_with('API_TRANSPORT',{'command':'/menu/add','operation':'WRITE','reason':'TimeoutError'})
     def admission_setup(self,stack,api,events,failures,initial_grant=False):
-        steps=('no_admission','active_order','checked','route_proof','current_candidate','no_existing_candidate','counters')
+        steps=('no_admission','active_order','checked','route_proof','current_candidate','no_existing_candidate','counters','current_host_policy')
         for step in steps:
             def run(*args,step=step):
                 events.append(step)
@@ -446,7 +447,7 @@ class TestLanPilot(unittest.TestCase):
             before=m.admission_readback(api,Mock(),self.j,['main'])
             self.assertEqual(before['mark'],0)
             self.assertEqual(events,['refresh','no_admission','active_order','checked','route_proof','current_candidate','no_existing_candidate',
-                                     'refresh','no_admission','active_order','checked','route_proof','current_candidate','no_existing_candidate','counters','no_admission'])
+                                     'refresh','no_admission','active_order','checked','route_proof','current_candidate','no_existing_candidate','counters','no_admission','current_host_policy'])
             writer.assert_not_called();self.assertFalse(self.j['lease_attempted'])
     def test_admission_persistent_transport_failure_stops_without_write(self):
         api=m.PilotAPI(Mock(),Mock());events=[]
@@ -454,6 +455,16 @@ class TestLanPilot(unittest.TestCase):
             writer=self.admission_setup(stack,api,events,{'route_proof':[TimeoutError(),ConnectionError()]})
             with self.assertRaises(ConnectionError):m.admission_readback(api,Mock(),self.j,['main'])
             self.assertEqual(events.count('refresh'),2);self.assertNotIn('counters',events);writer.assert_not_called()
+    def test_final_fresh_host_policy_drift_stops_admission(self):
+        api=m.PilotAPI(Mock(),Mock());events=[]
+        with ExitStack() as stack:
+            writer=self.admission_setup(stack,api,events,{'current_host_policy':[ValueError('GENIUS_POLICY_DRIFT')]})
+            with self.assertRaisesRegex(ValueError,'GENIUS_POLICY_DRIFT'):m.admission_readback(api,Mock(),self.j,['main'])
+            self.assertEqual(events[-1],'current_host_policy')
+            self.assertEqual(events.count('refresh'),1)
+            writer.assert_not_called()
+            self.assertFalse(self.j['lease_attempted'])
+
     def test_admission_policy_drift_is_not_retried(self):
         api=m.PilotAPI(Mock(),Mock());events=[]
         with ExitStack() as stack:
@@ -480,3 +491,88 @@ class TestLanPilot(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'PREMATURE_LEASE'):m.admission_readback(api,Mock(),self.j,['main'])
             self.assertEqual(events.count('refresh'),1);writer.assert_not_called()
 if __name__=='__main__':unittest.main()
+
+
+class TestHostPolicyGate(unittest.TestCase):
+    def test_each_request_rereads_fixed_target_no_snapshot(self):
+        writer=io.StringIO()
+        with patch.object(m,'host_overlap',side_effect=[False,True,False]) as check:
+            for _ in range(3):self.assertTrue(m.host_policy_reply(m.POLICY_REQUEST,'8.8.8.8',writer))
+        self.assertEqual(writer.getvalue(),'CLEAR\nOVERLAP\nCLEAR\n')
+        self.assertEqual(check.call_args_list,[unittest.mock.call('8.8.8.8')]*3)
+
+    def test_root_source_failure_fails_closed_then_fresh_read(self):
+        writer=io.StringIO()
+        with patch.object(m,'host_overlap',side_effect=[PermissionError('private path'),False]):
+            self.assertTrue(m.host_policy_reply(m.POLICY_REQUEST,'8.8.8.8',writer))
+            self.assertTrue(m.host_policy_reply(m.POLICY_REQUEST,'8.8.8.8',writer))
+        self.assertEqual(writer.getvalue(),'REVIEW\nCLEAR\n')
+
+    def test_arbitrary_request_cannot_select_file_or_target(self):
+        writer=io.StringIO()
+        with patch.object(m,'host_overlap') as check:
+            for line in ('OTHER',m.POLICY_REQUEST+'/etc/passwd',m.POLICY_REQUEST+' 1.1.1.1'):
+                self.assertFalse(m.host_policy_reply(line,'8.8.8.8',writer))
+        check.assert_not_called()
+        self.assertEqual(writer.getvalue(),'')
+
+    def test_worker_rejects_overlap_rejection_and_malformed_response(self):
+        for reply,expected in ((b'OVERLAP\n','GENIUS_POLICY_DRIFT'),(b'REVIEW\n','HOST_POLICY_UNAVAILABLE'),(b'','HOST_POLICY_UNAVAILABLE'),(b'UNKNOWN\n','HOST_POLICY_UNAVAILABLE')):
+            with patch.object(m,'read_policy_reply',return_value=reply),patch('builtins.print'):
+                with self.assertRaisesRegex(ValueError,expected):m.current_host_policy()
+        with patch.object(m,'read_policy_reply',return_value=b'CLEAR\n'),patch('builtins.print') as write:
+            self.assertTrue(m.current_host_policy())
+            write.assert_called_once_with(m.POLICY_REQUEST,flush=True)
+
+    def test_worker_pipe_close_or_timeout_is_review(self):
+        for error in (PermissionError(),TimeoutError(),BrokenPipeError()):
+            with patch.object(m,'read_policy_reply',side_effect=error),patch('builtins.print'):
+                with self.assertRaisesRegex(ValueError,'HOST_POLICY_UNAVAILABLE'):m.current_host_policy()
+
+    def test_actual_pipe_read_bounded_and_exact(self):
+        rd,wr=os.pipe()
+        try:
+            os.write(wr,b'CLEAR\n')
+            self.assertEqual(m.read_policy_reply(rd,.2),b'CLEAR\n')
+            with self.assertRaises(TimeoutError):m.read_policy_reply(rd,.02)
+            os.close(wr);wr=None
+            self.assertEqual(m.read_policy_reply(rd,.2),b'')
+        finally:
+            os.close(rd)
+            if wr is not None:os.close(wr)
+
+    def test_host_policy_uses_current_feed_and_ports(self):
+        with patch.object(m.pre,'readjson',side_effect=[{'destinations':['1.1.1.1/32']},{'destinations':['8.8.8.0/24']},{'destinations':[]}]),patch.object(m.port_config81,'current_ports',side_effect=[(3478,5349),(3478,5349),(443,)]):
+            self.assertFalse(m.host_overlap('8.8.8.8'))
+            self.assertTrue(m.host_overlap('8.8.8.8'))
+            self.assertTrue(m.host_overlap('8.8.8.8'))
+
+    def test_candidate_live_journal_and_late_host_policy_drift(self):
+        from types import SimpleNamespace
+        j={'args':ARGS,'items':[]}
+        mod=types.ModuleType('durable_router_stage')
+        mod.Store=Mock(return_value=Mock(load=Mock(return_value={'pending':None})))
+        scope={('LAN-ZONE',ipaddress.IPv4Network('10.100.0.0/16')):{'tcp','udp'}}
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(sys.modules,{'durable_router_stage':mod}))
+            gate=stack.enter_context(patch.object(m,'current_host_policy',side_effect=[True,ValueError('GENIUS_POLICY_DRIFT')]))
+            stack.enter_context(patch.object(m.stage,'prefix_items',return_value=[]))
+            stack.enter_context(patch.object(m.stage,'port_items',return_value={'objects':[]}))
+            stack.enter_context(patch.object(m.p,'topology',return_value=(None,'WAN')))
+            stack.enter_context(patch.object(m.pre,'owned_scopes',return_value=scope))
+            stack.enter_context(patch.object(m.pre,'live_scope_summary',return_value={'source_network_blockers':[]}))
+            stack.enter_context(patch.object(m.p,'rows',return_value=[]))
+            stack.enter_context(patch.object(m.policy,'analyze',return_value=[{'possible_overlap':0}]))
+            stack.enter_context(patch.object(m.c,'rules',return_value=[]))
+            rootread=stack.enter_context(patch.object(m.pre,'readjson',side_effect=PermissionError()))
+            with self.assertRaisesRegex(ValueError,'GENIUS_POLICY_DRIFT'):
+                m.current_candidate(Mock(),SimpleNamespace(path=Path('/tmp/mock/journal')),j)
+            self.assertEqual(gate.call_count,2)
+            rootread.assert_not_called()
+
+    def test_candidate_local_journal_permission_not_router_transport(self):
+        mod=types.ModuleType('durable_router_stage')
+        mod.Store=Mock(side_effect=PermissionError(13,'private file'))
+        with patch.dict(sys.modules,{'durable_router_stage':mod}):
+            with self.assertRaisesRegex(ValueError,'BASE_JOURNAL_UNAVAILABLE'):
+                m.current_candidate(Mock(),types.SimpleNamespace(path=Path('/tmp/mock/journal')),{'args':ARGS})

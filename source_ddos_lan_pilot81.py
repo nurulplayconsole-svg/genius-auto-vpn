@@ -6,7 +6,7 @@ port 443, no UDP/IPv6 changes. A router-local expiring destination list is
 the admission switch. Keep all fences/routes until admission is withdrawn.
 A journal survives transport loss; never delete foreign rules/connections.
 """
-import configparser, ipaddress as ip, json, os, secrets, shutil, subprocess, sys, tempfile, time
+import configparser, ipaddress as ip, json, os, secrets, select, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 import source_ddos_production_stage81 as s
 from source_ddos_production_stage81 import c, p, policy, pre, exact, need, stage, code, OID, Journal, FEED, PROFILE
@@ -200,19 +200,72 @@ def revoke(j,journal,reader,call):
     need(not lease_rows(reader,j),'LEASE_REMAINING')
     j['lease_attempted']=False;j['lease_id']=None;j['admitted']=False;journal.save(j)
 
+# The authoritative R46 policy is deliberately root-private. The worker
+# already runs as geniusautovpn5; never chmod the feed, grant root, or use
+# a stale startup snapshot for admission. systemd-run --pipe gives this
+# child a private stdin/stdout pair to its root launcher. Only a fixed
+# request is accepted; only a boolean decision about the root-selected
+# numeric candidate comes back. Every request rereads the live policy.
+POLICY_REQUEST='R81_DDOS_LAN_PILOT_HOST_POLICY_REQUEST'
+POLICY_REPLIES=(b'CLEAR\n',b'OVERLAP\n',b'REVIEW\n')
+
+def host_overlap(target):
+    dst=ip.IPv4Address(target)
+    ports=port_config81.current_ports()
+    feed=pre.readjson(FEED)['destinations']
+    return 443 in ports or any(dst in n for n in pre.net4(feed))
+
+def host_policy_reply(line,target,writer):
+    if line!=POLICY_REQUEST:return False
+    try:
+        overlap=host_overlap(target)
+        need(type(overlap) is bool,'HOST_POLICY_RESULT')
+        result='OVERLAP' if overlap else 'CLEAR'
+    except Exception as e:
+        emit('HOST_POLICY_SOURCE_REVIEW',{'reason':type(e).__name__})
+        result='REVIEW'
+    writer.write(result+'\n');writer.flush()
+    return True
+
+def read_policy_reply(fd,timeout=10):
+    end=time.monotonic()+timeout;out=b''
+    while len(out)<9:
+        left=end-time.monotonic()
+        if left<=0 or not select.select([fd],[],[],left)[0]:raise TimeoutError('HOST_POLICY_TIMEOUT')
+        part=os.read(fd,1)
+        if not part:break
+        out+=part
+        if part==b'\n':break
+    return out
+
+def current_host_policy():
+    try:
+        print(POLICY_REQUEST,flush=True)
+        result=read_policy_reply(sys.stdin.fileno())
+    except OSError as e:
+        emit('HOST_POLICY_IO_REVIEW',{'reason':type(e).__name__,'errno':e.errno})
+        raise ValueError('HOST_POLICY_UNAVAILABLE') from None
+    need(result in POLICY_REPLIES and result!=b'REVIEW\n','HOST_POLICY_UNAVAILABLE')
+    need(result==b'CLEAR\n','GENIUS_POLICY_DRIFT')
+    return True
+
 def current_candidate(reader,base,j):
     # The monitor+per-router locks exclude concurrent controller writes.
     # Reread feed and port configuration just before admission, not just
     # the root-side snapshot. Do not route a candidate newly owned by GENIUS.
     from durable_router_stage import Store
-    b=Store(base.path.parent).load();need(b and not b.get('pending'),'BASE_JOURNAL_PENDING')
+    try:b=Store(base.path.parent).load()
+    except OSError as e:
+        emit('CANDIDATE_JOURNAL_IO_REVIEW',{'reason':type(e).__name__,'errno':e.errno})
+        raise ValueError('BASE_JOURNAL_UNAVAILABLE') from None
+    need(b and not b.get('pending'),'BASE_JOURNAL_PENDING')
     _,_,address,endpoint,_,_,dev,src,target=j['args']
     dst=ip.IPv4Address(target)
-    ports=port_config81.current_ports()
-    feed=pre.readjson(FEED)['destinations']
+    current_host_policy()
+    emit('CANDIDATE_HOST_POLICY',{'fresh_root_read':True,'overlap':False})
     pi=stage.prefix_items(7,b);po=stage.port_items(b)['objects']
-    b4=pre.net4([*feed,*(a['fields']['dst-address'] for a in pi if a['kind']=='ROUTE' and a['fields'].get('dst-address')!='0.0.0.0/0')])
-    need(443 not in ports and not any(dst in n for n in b4),'GENIUS_POLICY_DRIFT')
+    b4=pre.net4([a['fields']['dst-address'] for a in pi if a['kind']=='ROUTE' and a['fields'].get('dst-address')!='0.0.0.0/0'])
+    need(not any(dst in n for n in b4),'GENIUS_POLICY_DRIFT')
     _,wan=p.topology(reader,endpoint)
     scopes=pre.owned_scopes(b,reader)
     need(set(scopes)=={(dev,ip.IPv4Network(src))} and not pre.live_scope_summary(scopes,reader,wan)['source_network_blockers'],'SCOPE_DRIFT')
@@ -227,6 +280,8 @@ def current_candidate(reader,base,j):
     need(all(r['possible_overlap']==0 for r in reports),'FOREIGN_MANGLE_DRIFT')
     need(not any(r.get('action')=='fasttrack-connection' and not p.switch_set(r,'disabled') for r in c.rules(reader,c.FILTER)),'FASTTRACK_DRIFT')
     need(not any(not p.switch_set(r,'disabled') for r in c.rules(reader,c.RAW)),'RAW_DRIFT')
+    current_host_policy()
+    emit('CANDIDATE_FINAL_HOST_POLICY',{'fresh_root_read':True,'overlap':False})
     return True
 
 def sole_source(reader,by):
@@ -541,6 +596,8 @@ def admission_readback(reader,base,j,main):
             phase='COUNTERS';before=counters(reader,j)
             no_admission(reader,j)
             emit('ADMISSION_CHECK',{'attempt':attempt,'stage':phase,'passed':True})
+            phase='FINAL_HOST_POLICY';current_host_policy()
+            emit('ADMISSION_CHECK',{'attempt':attempt,'stage':phase,'passed':True})
             return before
         except (TimeoutError,ConnectionError,OSError) as e:
             retry=live and attempt==1
@@ -565,6 +622,10 @@ def job(version,peer,binding,base,reader,call):
     private=cfg['Interface']['PrivateKey'];public=p.pub(private);server=cfg['Peer']['PublicKey'];port=int(cfg['Peer']['Endpoint'].rsplit(':',1)[1])
     endpoint,target=data['endpoint'],data['target']
     dev,src=s.qualify(reader,base,target,endpoint,address,data['ports'],data['feed'])
+    # Test the exact privilege boundary before adding any router resource.
+    # Recovery above remains independent of the feed and even of this pipe.
+    current_host_policy()
+    emit('HOST_POLICY_PRETEST',{'fresh_root_read':True,'overlap':False,'customer_admission':False})
     main=route_paths(reader,endpoint,target)
     wg=p.rows(reader,c.WG,'name,public-key,listen-port')
     need(not any(r.get('public-key')==public for r in wg),'PROFILE_ACTIVE')
@@ -676,10 +737,11 @@ def root():
             for f in HERE.glob('*.py'):shutil.copyfile(f,d/f.name);(d/f.name).chmod(0o644)
             (d/'lan-pilot.json').write_text(json.dumps(dict(endpoint=endpoint,target=target,ports=port_config81.current_ports(),feed=feed)));(d/'lan-pilot.json').chmod(0o644)
             args=['systemd-run','--quiet','--wait','--pipe','--collect','--property=User=geniusautovpn5','--property=Group=geniusautovpn5','--property=NoNewPrivileges=yes','--property=ProtectSystem=strict','--property=ProtectHome=yes','--property=PrivateTmp=yes','--property=ReadWritePaths=/var/lib/genius-auto-vpn-r18','--property=LoadCredential=monitor-key:/etc/genius-auto-vpn-r18/monitor.key','--property=LoadCredential=warp-profile:'+str(PROFILE),'--property=RuntimeMaxSec=1200s','/usr/bin/python3','-B',str(d/Path(__file__).name),'--worker']
-            with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1) as proc:
+            with subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1) as proc:
                 passed=False
                 for line in proc.stdout:
-                    line=line.rstrip()
+                    line=line.rstrip('\r\n')
+                    if host_policy_reply(line,target,proc.stdin):continue
                     if line.startswith(('R81_DDOS_LAN_PILOT_','R81_DDOS_PRODUCTION_STAGE_','R81_WARP_ROUTER_LOCK_','R81_WARP_ROUTER_PROFILE_','R81_WARP_ROUTER_DEPENDENCIES=','R81_EXACT_CLEANUP_API_CONNECTED=','R81_EXACT_CLEANUP_RECONNECT=','RESULT=')):print(line,flush=True)
                     passed|=line==MARKER
                 need(proc.wait(timeout=15)==0 and passed,'PILOT_REVIEW')
