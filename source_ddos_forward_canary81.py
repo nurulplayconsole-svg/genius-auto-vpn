@@ -265,33 +265,141 @@ def dynamic_safe(rs,row,chain,items,hotspot_safe=False):
     # Dynamic dstnat/mangle can change a test packet before the fences.
     return False
 
-def order(reader,items,baseline,source_proven):
-    by={a['label']:a for a in items}
+def fence_context(reader,by):
     devs={by['warp']['match']['name'],by['ipip']['match']['name'],by['allow-outer']['match']['in-interface']}
     hs=p.rows(reader,'/ip/hotspot/','interface,disabled')
     hp={r.get('interface') for r in hs if not p.switch_set(r,'disabled')}
     bp=p.rows(reader,'/interface/bridge/port/','interface,bridge,disabled')
     hotspot_safe=not (devs&hp) and not any(r.get('interface') in devs and r.get('bridge') in hp and not p.switch_set(r,'disabled') for r in bp)
-    need(foreign(reader,items)==baseline,'FOREIGN_STATIC_ORDER_DRIFT')
+    names={r.get('name') for r in p.rows(reader,'/interface/','name')}
+    return hotspot_safe,names
+
+def fence_groups(items):
     for menu in MENUS:
-        rs=rules(reader,menu)
-        for chain in {a['match']['chain'] for a in items if a['path']==menu}:
-            owned=[a for a in reversed(items) if a['path']==menu and a['match']['chain']==chain]
-            expected=[a['id'] for a in owned]
-            live=[]
-            for r in rs:
-                if r.get('chain')!=chain or p.switch_set(r,'disabled'):continue
-                if p.switch_set(r,'dynamic'):
-                    if chain=='srcnat' and not source_proven:
-                        # Before addresses, no traffic is possible; verify
-                        # again after the sole source address exists.
-                        safe=p.nv_dynamic_nat_proof(r,by['nat']['match'],'PLAN_ONLY')[0]
-                    else:safe=dynamic_safe(rs,r,chain,by,hotspot_safe)
-                    if safe:continue
-                live.append(r['.id'])
-            if live[:len(expected)]!=expected:
-                emit('ORDER_REVIEW',{'menu':menu,'chain':chain,'expected_owned':len(expected),'leading_owned':sum(x in expected for x in live[:len(expected)])})
-                raise ValueError('GUARD_ORDER')
+        for chain in sorted({a['match']['chain'] for a in items if a['path']==menu}):
+            yield menu,chain,[a for a in reversed(items) if a['path']==menu and a['match']['chain']==chain]
+
+def input_disjoint(row,remaining,names):
+    # A positive exact ingress can be disjoint from every remaining guard.
+    # A negation, absent matcher, unknown name/list, or unproven protocol
+    # cannot establish this. Do not infer from HotSpot chain names.
+    if not remaining or p.switch_set(row,'invalid'):return False
+    ingress=row.get('in-interface')
+    if not ingress or ingress.startswith('!') or ingress not in names:return False
+    proto={'4':'ipencap','6':'tcp','17':'udp','1':'icmp'}
+    def disjoint(a):
+        f=a['match'];other=f.get('in-interface')
+        if other and not other.startswith('!') and other in names and other!=ingress:return True
+        rproto=proto.get(row.get('protocol'),row.get('protocol'))
+        fproto=proto.get(f.get('protocol'),f.get('protocol'))
+        return rproto in ('tcp','udp','icmp','ipencap') and fproto in ('tcp','udp','icmp','ipencap') and rproto!=fproto
+    return all(disjoint(a) for a in remaining)
+
+def effective_rows(reader,menu,chain,owned,by,source_proven,context=None):
+    rs=rules(reader,menu)
+    hotspot_safe,names=context if context is not None else fence_context(reader,by)
+    live=[];prefix=0
+    for r in rs:
+        if r.get('chain')!=chain or p.switch_set(r,'disabled'):continue
+        if p.switch_set(r,'dynamic'):
+            if chain=='srcnat' and not source_proven:
+                safe=p.nv_dynamic_nat_proof(r,by['nat']['match'],'PLAN_ONLY')[0]
+            else:
+                safe=dynamic_safe(rs,r,chain,by,hotspot_safe)
+                # Only reason over the not-yet-proven suffix of this
+                # exact ordered input block. Once order is disturbed,
+                # require the complete block again, not a partial proof.
+                if not safe and menu==FILTER and chain=='input':
+                    rest=owned[prefix:] if prefix==len(live) else owned
+                    safe=input_disjoint(r,rest,names)
+            if safe:continue
+        if prefix==len(live) and prefix<len(owned) and r.get('.id')==owned[prefix]['id']:
+            prefix+=1
+        live.append(r)
+    return live
+
+def order_good(live,owned):
+    return [r.get('.id') for r in live[:len(owned)]]==[a['id'] for a in owned]
+
+def order_diag(menu,chain,live,owned,phase):
+    labels={a['id']:a['label'] for a in owned}
+    allowed={'accept','drop','reject','jump','return','passthrough','fasttrack-connection','src-nat','dst-nat','masquerade','redirect','mark-connection','mark-routing','mark-packet','log','notrack'}
+    summary=[]
+    for r in live[:len(owned)+3]:
+        if r.get('.id') in labels:summary.append({'owned':labels[r['.id']]})
+        else:summary.append({'foreign_action':r.get('action') if r.get('action') in allowed else 'OTHER',
+            'dynamic':p.switch_set(r,'dynamic'),'invalid':p.switch_set(r,'invalid'),
+            'has_ingress_match':bool(r.get('in-interface')),'has_protocol_match':bool(r.get('protocol'))})
+    emit('ORDER_DIAGNOSTIC',{'menu':menu,'chain':chain,'phase':phase,
+        'expected_owned':len(owned),'leading_owned':sum(r.get('.id') in labels for r in live[:len(owned)]),
+        'effective_prefix':summary})
+
+def staged_identity(reader,a):
+    need(a.get('attempted') and a.get('id') and OID.fullmatch(a['id']),'GUARD_UNJOURNALED')
+    r=check(reader,a,False)
+    need(not p.switch_set(r,'disabled'),'GUARD_DISABLED')
+    return r
+
+def stage_order(reader,call,items,baseline):
+    # No addresses assigned and no forwarding interfaces enabled. Never
+    # move a foreign/static/dynamic rule: only an exact journaled pilot
+    # rule may be moved, to a static same-chain destination.
+    by={a['label']:a for a in items}
+    for label in ('warp','ipip'):
+        a=by[label];need(a.get('attempted') and a.get('id') and p.on(check(reader,a,False).get('disabled')),'GUARD_STAGE_INTERFACE_ACTIVE')
+    need(not any(a['attempted'] for a in items if a['path'] in (ADDR,ROUTE)),'GUARD_STAGE_ADDRESS_PRESENT')
+    need(foreign(reader,items)==baseline,'FOREIGN_STATIC_ORDER_DRIFT')
+    context=fence_context(reader,by)
+    for menu,chain,owned in fence_groups(items):
+        for a in owned:staged_identity(reader,a)
+        live=effective_rows(reader,menu,chain,owned,by,False,context)
+        if order_good(live,owned):continue
+        order_diag(menu,chain,live,owned,'INITIAL')
+        ids={a['id'] for a in owned}
+        need(all(sum(r.get('.id')==a['id'] for r in live)==1 for a in owned),'GUARD_MISSING')
+        # An unproven dynamic rule cannot be made safe by assuming it is
+        # movable or by ignoring it. If the obstruction remains after
+        # exact static reordering, REVIEW and cleanup without activation.
+        moved=0
+        static=[r for r in live if not p.switch_set(r,'dynamic')]
+        if order_good(static,owned):
+            emit('ORDER_REPAIR',{'menu':menu,'chain':chain,'owned_moves':0,
+                'foreign_static_order_unchanged':True,'order_proven':False})
+            raise ValueError('GUARD_DYNAMIC_ORDER_UNPROVEN')
+        for a in reversed(owned):
+            need(foreign(reader,items)==baseline,'FOREIGN_STATIC_ORDER_DRIFT')
+            staged_identity(reader,a)
+            current=[r for r in rules(reader,menu) if r.get('chain')==chain and
+                not p.switch_set(r,'dynamic') and not p.switch_set(r,'disabled')]
+            need(current and sum(r.get('.id')==a['id'] for r in current)==1,'GUARD_MOVE_IDENTITY')
+            anchor=current[0]
+            need(OID.fullmatch(anchor.get('.id','')) and
+                (anchor['.id'] in ids or anchor['.id'] in baseline[menu]),'GUARD_MOVE_ANCHOR')
+            if anchor['.id']==a['id']:continue
+            call(p.cmd(menu,'move',{'.id':a['id'],'destination':anchor['.id']}))
+            staged_identity(reader,a)
+            need(foreign(reader,items)==baseline,'FOREIGN_STATIC_ORDER_DRIFT')
+            moved+=1
+        live=effective_rows(reader,menu,chain,owned,by,False)
+        order_diag(menu,chain,live,owned,'AFTER_OWNED_MOVE')
+        emit('ORDER_REPAIR',{'menu':menu,'chain':chain,'owned_moves':moved,
+            'foreign_static_order_unchanged':True,'order_proven':order_good(live,owned)})
+        need(order_good(live,owned),'GUARD_ORDER_UNPROVEN')
+    return order(reader,items,baseline,False)
+
+def order(reader,items,baseline,source_proven):
+    by={a['label']:a for a in items}
+    need(foreign(reader,items)==baseline,'FOREIGN_STATIC_ORDER_DRIFT')
+    if source_proven:
+        w=by['warp']['match']['name']
+        ar=[r for r in p.rows(reader,ADDR,'address,interface,actual-interface,disabled') if r.get('interface')==w or r.get('actual-interface')==w]
+        need(len(ar)==1 and ar[0].get('address')==by['warp-address']['match']['address'] and not p.switch_set(ar[0],'disabled'),'WARP_SOLE_SOURCE_DRIFT')
+    context=fence_context(reader,by)
+    for menu,chain,owned in fence_groups(items):
+        live=effective_rows(reader,menu,chain,owned,by,source_proven,context)
+        if not order_good(live,owned):
+            order_diag(menu,chain,live,owned,'GUARD_REVIEW')
+            raise ValueError('GUARD_ORDER')
     return True
 
 def select_check(reader,base_journal,target,source,router,profile,endpoint,mgmt):
@@ -417,7 +525,7 @@ def job(version,peer,binding,base_journal,reader,call):
             if a['path'] in MENUS:
                 first=next((r for r in rules(reader,a['path']) if r.get('chain')==f['chain'] and not p.switch_set(r,'dynamic')),None)
                 if first:f['place-before']=first['.id']
-            if a['label']=='warp-address':order(reader,items,baseline,False)
+            if a['label']=='warp-address':stage_order(reader,call,items,baseline)
             a['attempted']=True;journal.save(j)
             rows=call(p.cmd(a['path'],'add',f))
             ret=[r.get('ret') for r in rows if OID.fullmatch(r.get('ret',''))]
