@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OPSS: one temporary IPv4 TCP443 forwarding canary, via IPIP inside the
+"""OPSS: one temporary IPv4 TCP443 forwarding/outage/recovery canary, via IPIP inside the
 already authorized management WireGuard. No LAN device required. No customer
 routing edits, production relay, existing peer edits, IPv6 config or reboot.
 Root owns a private network namespace and bounded packet relay; unprivileged
@@ -19,7 +19,9 @@ import port_config81
 
 HERE=Path(__file__).resolve().parent
 HOST='api.ipify.org'; PEER=p.PEER; LOCAL='10.253.246.1'; DEV='g-auto-v7'
-MARKER='RESULT=R81_OPSS_SYNTHETIC_IPV4_FORWARD_WARP_PASS'
+MARKER='RESULT=R81_OPSS_SYNTHETIC_IPV4_WARP_OUTAGE_RECOVERY_PASS'
+PHASES=('UP','ROUTE_DOWN','PEER_DOWN','RECOVERED')
+COUNTERS=('raw-ipip-tcp','send','return','drop-ipip-in')
 IPIP='/interface/ipip/'; MANGLE='/ip/firewall/mangle/'
 FILTER=p.FILTER; NAT=p.NAT; RAW='/ip/firewall/raw/'
 TABLE=p.TABLE; WG=p.WG; ADDR=p.ADDR; ROUTE=p.ROUTE; PEERS=p.PEERS
@@ -554,11 +556,52 @@ def cleanup(j,journal,binding,reader,call):
     need(same,'FOREIGN_ORDER_CHANGED')
 
 def rpc(sock,mode):
+    need(mode in PHASES,'RELAY_MODE')
     sock.sendall((mode+'\n').encode())
     f=sock.makefile('rb');data=f.readline(1025);f.close()
     need(len(data)<=1024 and data.endswith(b'\n'),'RELAY_REPLY')
-    d=json.loads(data);need(d.get('mode')==mode and type(d.get('sent')) is int and type(d.get('received')) is int,'RELAY_SCHEMA')
+    d=json.loads(data)
+    need(d.get('mode')==mode and all(type(d.get(k)) is int and 0<=d[k]<=256 for k in ('sent','received')) and type(d.get('tls')) is bool and type(d.get('returncode')) is int,'RELAY_SCHEMA')
     return d
+
+def owned_toggle(reader,call,j,journal,item,disabled):
+    # Only the already-created test route or peer, never the production
+    # interface or routing table. Cleanup accepts either enabled state.
+    need((item['label'],item['path']) in (('route',ROUTE),('peer',PEERS)) and
+         item.get('attempted') and OID.fullmatch(item.get('id') or '') and
+         sum(a is item for a in j['items'])==1 and type(disabled) is bool,'OUTAGE_TOGGLE_SCOPE')
+    row=check(reader,item,False)
+    need(p.on(row.get('disabled'))== (not disabled) and row.get('disabled') in ('true','false','yes','no'),'OUTAGE_TOGGLE_PRIOR_STATE')
+    j['outage_intent']={'label':item['label'],'disabled':disabled};journal.save(j)
+    call(p.cmd(item['path'],'set',{'.id':item['id'],'disabled':'yes' if disabled else 'no'}))
+    row=check(reader,item,False)
+    need((p.on if disabled else p.off)(row.get('disabled')),'OUTAGE_TOGGLE_READBACK')
+    j.pop('outage_intent');journal.save(j)
+
+def phase_evidence(mode,result,before,after):
+    need(mode in PHASES and result.get('mode')==mode and type(result.get('sent')) is int and result['sent']>0,'OUTAGE_NO_TEST_PACKETS')
+    need(len(before)==len(after)==6,'OUTAGE_COUNTER_SHAPE')
+    delta=[b-a for a,b in zip(before,after)]
+    # A disabled peer may reset its byte counters, so compare only filter
+    # and raw counters in negative phases.
+    need(all(d>=0 for d in delta[2:]) and delta[2]>0,'OUTAGE_INGRESS_UNPROVEN')
+    detail=dict(phase=mode,tls_public_ipv4=result['tls'],curl_returncode=result['returncode'],
+        synthetic_sent=result['sent'],synthetic_return=result['received'],
+        raw_ingress_packets=delta[2],forward_send_packets=delta[3],
+        forward_return_packets=delta[4],forward_drop_packets=delta[5])
+    if mode in ('UP','RECOVERED'):
+        detail.update(warp_rx_delta=delta[0],warp_tx_delta=delta[1])
+        emit('PACKET_READBACK',detail)
+        need(result['tls'] is True and result['returncode']==0 and result['received']>0 and all(d>0 for d in delta[:5]),'FORWARDED_TLS_UNPROVEN')
+    else:
+        # Connection refusal or timeout, plus router ingress attribution.
+        # No returned TCP packet, no admitted return. Route failure may
+        # drop before FORWARD; peer failure must target only the owned WG.
+        emit('OUTAGE_PACKET_READBACK',detail)
+        need(result['tls'] is False and result['returncode'] in (7,28) and result['received']==0 and delta[4]==0,'OUTAGE_UNEXPECTED_RETURN')
+        if mode=='ROUTE_DOWN':need(delta[3]==0,'OUTAGE_ROUTE_SEND')
+        else:need(delta[3]>0,'OUTAGE_PEER_PATH_UNPROVEN')
+    return detail
 
 def job(version,peer,binding,base_journal,reader,call):
     need(version==7 and peer==PEER,'PEER_SCOPE')
@@ -627,28 +670,54 @@ def job(version,peer,binding,base_journal,reader,call):
             if p.fresh_peer(q,endpoint,port):break
             time.sleep(2)
         else:raise ValueError('HANDSHAKE_TIMEOUT')
-        def guard():
+        def guard(mode='UP'):
+            route_down=mode=='ROUTE_DOWN';peer_down=mode=='PEER_DOWN'
             need(not any(r.get('action')=='fasttrack-connection' and not p.switch_set(r,'disabled') for r in rules(reader,FILTER)),'FASTTRACK_DRIFT')
-            raw_ingress_proof(reader,by)
             order(reader,items,baseline,True)
-            for a in items:check(reader,a)
-            route=check(reader,by['route'])
-            need(p.on(route.get('active')) and route.get('immediate-gw') in (w,w+'@main',target+'%'+w),'WARP_ROUTE_INACTIVE')
+            for a in items:
+                expected_disabled=(a['label']=='route' and route_down) or (a['label']=='peer' and peer_down)
+                r=check(reader,a,not expected_disabled)
+                if expected_disabled:need(p.on(r.get('disabled')),'OUTAGE_DISABLED_UNPROVEN')
+                elif a['label'] in ('route','peer'):need(p.off(r.get('disabled')),'OUTAGE_ENABLED_UNPROVEN')
+            route=check(reader,by['route'],not route_down)
+            if route_down:need(p.on(route.get('disabled')) and not p.switch_set(route,'active'),'OUTAGE_ROUTE_STILL_ACTIVE')
+            else:need(p.on(route.get('active')) and route.get('immediate-gw') in (w,w+'@main',target+'%'+w),'WARP_ROUTE_INACTIVE')
+            # No alternate peer or route exists in the dedicated test table.
+            peers=p.rows(reader,PEERS,'interface,disabled')
+            need([r.get('.id') for r in peers if r.get('interface')==w]==[by['peer']['id']],'OUTAGE_OTHER_PEER')
             rs=p.rows(reader,ROUTE,'dst-address,routing-table,active,disabled,immediate-gw,gateway')
+            need([r.get('.id') for r in rs if r.get('routing-table')==t]==[by['route']['id']],'OUTAGE_OTHER_ROUTE')
             need([p.best_route(rs,x) for x in (LOCAL,target,endpoint)]==baseline_paths,'MAIN_PATH_DRIFT')
             src_routes=p.best_route(rs,source)
             need(len(src_routes)==1 and src_routes[0].get('dst-address')==source+'/32' and i in src_routes[0].get('immediate-gw',''),'IPIP_RETURN_ROUTE')
-        def measure():
-            q=check(reader,by['peer'])
-            return [p.counter(q,'rx'),p.counter(q,'tx'),int(check(reader,by['send']).get('packets','0')),int(check(reader,by['return']).get('packets','0'))]
-        step='FORWARDED_TLS';guard();before=measure()
-        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
-            s.settimeout(45);s.connect(str(HERE/'relay.sock'))
-            result=rpc(s,'UP')
-        after=measure();guard()
-        delta=[y-x for x,y in zip(before,after)]
-        emit('PACKET_READBACK',{'tls_public_ipv4':result.get('tls') is True,'synthetic_sent':result['sent'],'synthetic_return':result['received'],'warp_rx_delta':delta[0],'warp_tx_delta':delta[1],'forward_send_packets':delta[2],'forward_return_packets':delta[3]})
-        need(result.get('tls') is True and result['sent']>0 and result['received']>0 and all(d>0 for d in delta),'FORWARDED_TLS_UNPROVEN')
+        def measure(mode):
+            q=check(reader,by['peer'],mode!='PEER_DOWN')
+            return [p.counter(q,'rx'),p.counter(q,'tx'),*(int(check(reader,by[k])['packets']) for k in COUNTERS)]
+        def probe(mode):
+            guard(mode);before=measure(mode)
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+                s.settimeout(45);s.connect(str(HERE/'relay.sock'))
+                proof=rpc(s,mode)
+            after=measure(mode);guard(mode)
+            phase_evidence(mode,proof,before,after)
+        step='FORWARDED_TLS_UP';probe('UP')
+        step='ROUTE_DOWN'
+        owned_toggle(reader,call,j,journal,by['route'],True)
+        probe('ROUTE_DOWN')
+        step='ROUTE_RESTORE'
+        owned_toggle(reader,call,j,journal,by['route'],False)
+        guard()
+        step='PEER_DOWN'
+        owned_toggle(reader,call,j,journal,by['peer'],True)
+        probe('PEER_DOWN')
+        step='PEER_RESTORE'
+        owned_toggle(reader,call,j,journal,by['peer'],False)
+        for _ in range(20):
+            if p.fresh_peer(check(reader,by['peer']),endpoint,port):break
+            time.sleep(2)
+        else:raise ValueError('RECOVERY_HANDSHAKE_TIMEOUT')
+        step='FORWARDED_TLS_RECOVERED';probe('RECOVERED')
+        emit('OUTAGE_RECOVERY_PROOF',{'router':'OPSS','route_loss_blocked':True,'peer_disabled_blocked':True,'tls_recovered':True,'synthetic_ipv4_only':True,'production_activated':False})
         result=True
     except (TimeoutError,ConnectionError,OSError):
         interrupted=True;emit('STAGE_REVIEW',{'stage':step,'reason':'CONNECTION_INTERRUPTED'});raise
@@ -697,9 +766,12 @@ def tun_create(ns,source,target):
         if 'fd' in locals() and fd is not None:os.close(fd)
         run('ip','netns','del',ns);raise
 
-def relay(ns,fd,tx,rx,source,target):
+def relay(ns,fd,tx,rx,source,target,mode):
+    need(mode in PHASES,'RELAY_MODE')
     ports=set();sent=received=0
-    args=['ip','netns','exec',ns,'curl','-4','-fsS','--noproxy','*','--proto','=https','--connect-timeout','8','--max-time','18','--max-filesize','128','--resolve',f'{HOST}:443:{target}',f'https://{HOST}/']
+    localport=53000+PHASES.index(mode)
+    connect,max_time=('5','9') if mode in ('ROUTE_DOWN','PEER_DOWN') else ('8','18')
+    args=['ip','netns','exec',ns,'curl','-4','-fsS','--noproxy','*','--proto','=https','--local-port',str(localport),'--connect-timeout',connect,'--max-time',max_time,'--max-filesize','128','--resolve',f'{HOST}:443:{target}',f'https://{HOST}/']
     with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as child:
         try:
             end=time.monotonic()+22
@@ -708,7 +780,7 @@ def relay(ns,fd,tx,rx,source,target):
                 for f in ready:
                     if f==fd:
                         data=os.read(fd,2048)
-                        if tcp_scope(data,source,target,False,ports):
+                        if len(data)>=24 and int.from_bytes(data[20:22],'big')==localport and tcp_scope(data,source,target,False,ports):
                             need(sent<256,'PACKET_LIMIT');tx.send(data);sent+=1
                     else:
                         data,addr=rx.recvfrom(65535)
@@ -722,7 +794,7 @@ def relay(ns,fd,tx,rx,source,target):
             if child.returncode==0:
                 try:tls=ip.IPv4Address(body.decode().strip()).is_global
                 except (ValueError,UnicodeError):pass
-            return dict(mode='UP',sent=sent,received=received,tls=tls)
+            return dict(mode=mode,sent=sent,received=received,tls=tls,returncode=child.returncode)
         finally:
             if child.poll() is None:child.kill();child.wait()
 
@@ -753,18 +825,21 @@ def root():
                 stop=threading.Event()
                 def serve():
                     try:
-                        while not stop.is_set():
-                            try:c,_=srv.accept();break
-                            except TimeoutError:continue
-                        else:return
-                        with c:
-                            c.settimeout(5);pid,uid,gid=struct.unpack('3i',c.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
-                            with c.makefile('rb') as request:
-                                mode=request.readline(16)
-                            need(uid==u.pw_uid and mode==b'UP\n','RELAY_CALLER')
-                            need(route_ok(7,PEER,DEV),'MANAGEMENT_ROUTE_DRIFT')
-                            rx.bind((DEV,0x0800));result=relay(ns,fd,tx,rx,source,target)
-                            relay_ok.append(result.get('tls') is True);c.sendall((json.dumps(result)+'\n').encode())
+                        for phase in PHASES:
+                            while not stop.is_set():
+                                try:c,_=srv.accept();break
+                                except TimeoutError:continue
+                            else:return
+                            with c:
+                                c.settimeout(5);pid,uid,gid=struct.unpack('3i',c.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+                                with c.makefile('rb') as request:
+                                    mode=request.readline(16)
+                                need(uid==u.pw_uid and mode==(phase+'\n').encode(),'RELAY_CALLER')
+                                need(route_ok(7,PEER,DEV),'MANAGEMENT_ROUTE_DRIFT')
+                                if phase=='UP':rx.bind((DEV,0x0800))
+                                result=relay(ns,fd,tx,rx,source,target,phase)
+                                relay_ok.append((phase,result.get('tls') is True))
+                                c.sendall((json.dumps(result)+'\n').encode())
                     except Exception as e:emit('HOST_RELAY_REVIEW',code(e))
                 thread=threading.Thread(target=serve,daemon=True);thread.start()
                 args=['systemd-run','--quiet','--wait','--pipe','--collect','--property=User=geniusautovpn5','--property=Group=geniusautovpn5','--property=NoNewPrivileges=yes','--property=ProtectSystem=strict','--property=ProtectHome=yes','--property=PrivateTmp=yes','--property=ReadWritePaths=/var/lib/genius-auto-vpn-r18','--property=LoadCredential=monitor-key:/etc/genius-auto-vpn-r18/monitor.key','--property=LoadCredential=warp-profile:'+str(PROFILE),'--property=RuntimeMaxSec=1200s','/usr/bin/python3','-B',str(d/Path(__file__).name),'--worker']
@@ -775,7 +850,7 @@ def root():
                             line=line.rstrip('\r\n')
                             if line.startswith(('R81_DDOS_FORWARD_','R81_WARP_ROUTER_LOCK_','R81_WARP_ROUTER_PROFILE_','R81_EXACT_CLEANUP_API_CONNECTED=')):print(line,flush=True)
                             passed|=line==MARKER
-                        need(proc.wait(timeout=15)==0 and passed and relay_ok==[True],'CANARY_REVIEW')
+                        need(proc.wait(timeout=15)==0 and passed and relay_ok==[(phase,phase in ('UP','RECOVERED')) for phase in PHASES],'CANARY_REVIEW')
                 finally:stop.set();thread.join(timeout=25)
                 need(not thread.is_alive(),'RELAY_STILL_RUNNING')
         finally:
