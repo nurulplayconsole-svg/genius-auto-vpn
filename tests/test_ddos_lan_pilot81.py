@@ -136,12 +136,15 @@ class TestLanPilot(unittest.TestCase):
             self.assertEqual(rows.call_count,3)
             self.assertTrue(all(a.args[0] is reader for a in rows.call_args_list))
         self.assertTrue(self.j['lease_attempted'])
-    def exercise_job(self,fail_pretest=False,invalid_guard=None,foreign_peer=False,transient_group=False,order_only_invalid=False,peer_drift_after_group=False):
+    def exercise_job(self,fail_pretest=False,invalid_guard=None,foreign_peer=False,transient_group=False,order_only_invalid=False,peer_drift_after_group=False,transient_object=None,order_only_object=None):
         # Execute the real job, grant and expire with a router-like address
         # list and clock. Do not mock expire: both call sites must pass the
         # actual reader and exercise router-local expiration.
-        clock=[0];lease=[None];state={};events=[];saved=[];messages=[]
-        def sleep(n):clock[0]+=n
+        clock=[0];lease=[None];state={};events=[];saved=[];messages=[];settle_deadlines={}
+        def sleep(n):
+            clock[0]+=n
+            for label,deadline in settle_deadlines.items():
+                if clock[0]>=deadline:state[label]['invalid']='false'
         def router_rows(reader,path,fields,q=()):
             if path==m.c.WG:return []
             if path in (m.c.PEERS,m.c.ADDR,m.c.ROUTE):
@@ -182,6 +185,8 @@ class TestLanPilot(unittest.TestCase):
                 label,row=next((label,r) for label,r in state.items() if r['.id']==fields['.id']);row['disabled']='false' if fields['disabled']=='no' else 'true'
                 events.append(('toggle',label,fields['disabled']))
                 if label==invalid_guard and fields['disabled']=='no':row['invalid']=''
+                if label==transient_object and fields['disabled']=='no':
+                    row['invalid']='true';settle_deadlines[label]=clock[0]+2
                 if transient_group and label in ('return-drop','return-counter') and fields['disabled']=='no':
                     row['invalid']='true'
                 if transient_group and label=='return-jump' and fields['disabled']=='no':
@@ -191,10 +196,10 @@ class TestLanPilot(unittest.TestCase):
         def row(reader,a):return state.get(a['label'])
         def rules(reader,menu):
             rs=[dict(r) for r in reversed(list(state.values())) if 'chain' in r]
-            if order_only_invalid:
-                for r in rs:
-                    if r.get('comment','').endswith('-return-drop') and r.get('disabled')=='false':
-                        r['invalid']='true'
+            for r in rs:
+                if r.get('disabled')=='false' and ((order_only_invalid and r.get('comment','').endswith('-return-drop')) or
+                    (order_only_object and r.get('comment','').split('-',1)[-1]==order_only_object)):
+                    r['invalid']='true'
             return rs
         def cleanup(j,*args):
             events.append(('cleanup',j['admitted']))
@@ -342,6 +347,46 @@ class TestLanPilot(unittest.TestCase):
     def test_unknown_flag_not_normalized(self):
         for r,want in (({},'ABSENT'),({'invalid':'false'},'FALSE'),({'invalid':''},'PRESENT_FLAG'),({'invalid':'true'},'TRUE'),({'invalid':'other'},'UNKNOWN')):
             self.assertEqual(m.invalid_form(r),want)
+    def test_all_pre_admission_objects_can_settle_transient_invalid(self):
+        for label in ('guard','mark-egress-guard','drop-warp-unleased','input-guard','output-fence','nat','mark','blackhole','route','peer','address','warp'):
+            result,events,messages,saved=self.exercise_job(transient_object=label)
+            self.assertTrue(result,label)
+            samples=[d for k,d in messages if k=='OBJECT_SETTLE' and d['label']==label]
+            self.assertEqual(samples[0]['flags']['exact'],'TRUE',label)
+            self.assertEqual(samples[-1]['consecutive_valid'],2,label)
+            self.assertTrue(all(not d['customer_admission'] for d in samples))
+            self.assertEqual(sum(e==('toggle',label,'no') for e in events),1)
+    def test_guard_persistent_invalid_blocks_address_peer_and_lease(self):
+        result,events,messages,saved=self.exercise_job(invalid_guard='guard')
+        self.assertFalse(result)
+        self.assertEqual(dict(messages)['REVIEW'],{'stage':'ARM_GUARD','reason':'OBJECT_INVALID'})
+        self.assertFalse(any(e[0]=='toggle' and e[1] in ('address','peer','route','mark') for e in events))
+        self.assertEqual(len([d for k,d in messages if k=='OBJECT_SETTLE' and d['label']=='guard']),m.SETTLE_SAMPLES)
+    def test_guard_invalid_order_only_blocks(self):
+        result,events,messages,saved=self.exercise_job(order_only_object='guard')
+        self.assertFalse(result)
+        self.assertEqual(dict(messages)['REVIEW'],{'stage':'ARM_GUARD','reason':'OBJECT_SETTLE_UNPROVEN'})
+        self.assertFalse(any(e[0]=='toggle' and e[1] in ('address','peer','route','mark') for e in events))
+    def test_settle_rejects_any_existing_lease_before_write(self):
+        call=Mock();a=self.by['guard']
+        with patch.object(m.s,'row',return_value=self.row(a,'true')),patch.object(m,'lease_rows',return_value=[self.lease()]),self.assertRaisesRegex(ValueError,'PREMATURE_LEASE'):
+            m.toggle(self.j,Mock(),Mock(),call,a,False,settle=True)
+        call.assert_not_called()
+    def test_settle_rejects_admitted_journal(self):
+        self.j['admitted']=True;call=Mock();a=self.by['guard']
+        with patch.object(m.s,'row',return_value=self.row(a,'true')),self.assertRaisesRegex(ValueError,'PREMATURE_LEASE'):
+            m.toggle(self.j,Mock(),Mock(),call,a,False,settle=True)
+        call.assert_not_called()
+    def test_settle_never_accepts_identity_or_unknown_flags(self):
+        a=self.by['guard'];r=self.row(a)
+        for drift in ({'invalid':'unrecognized'},{'action':'accept'}):
+            with patch.object(m.s,'row',return_value=r),patch.object(m,'lease_rows',return_value=[]),patch.object(m.c,'rules',return_value=[dict(r,**drift)]),self.assertRaises(ValueError):
+                m.settled_enabled(Mock(),self.j,a)
+    def test_live_check_does_not_wait_on_invalid(self):
+        a=self.by['guard'];r=dict(self.row(a),invalid='true')
+        with patch.object(m.s,'row',return_value=r),patch.object(m.time,'sleep') as sleep,patch.object(m,'emit'),self.assertRaisesRegex(ValueError,'OBJECT_INVALID'):
+            m.checked(Mock(),a,False)
+        sleep.assert_not_called()
     def test_legacy_journal_still_validates_and_cleans(self):
         j=dict(self.j,route_mode=m.LEGACY_MODE,items=m.legacy_plan(TAG,*ARGS))
         for i,a in enumerate(j['items']):a['id']='*'+format(i+1,'X');a['attempted']=True
