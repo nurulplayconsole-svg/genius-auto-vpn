@@ -131,7 +131,7 @@ def cleanup(v,peer,identity,journal,reader,writer):
     old=pilot.clear_previous_lease()
     if j is not None:journal.path.unlink()
     return {'router':name,'removed':removed,'old_lease_entries_removed':old,'remaining':0,'journal_remaining':journal.path.exists(),'result':'PASS'}
-def run_v7(job=cleanup):
+def run_v7(job=cleanup,session_factory=None):
     sys.path.insert(0,'/opt/genius-auto-vpn-r55')
     import fleet_transport as ft
     from reconcile import inventory,binding
@@ -153,11 +153,23 @@ def run_v7(job=cleanup):
         try:
             with retry_lock(store.lock,seconds=75):
                 j=store.load();need(j and (j['binding'],j['generation'],j['ip'])==(bid,gen,p['ip']),'JOURNAL_BINDING')
-                with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as s:
-                    s.settimeout(8);s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,b'g-auto-v7\0');s.bind(('10.253.246.1',0));s.connect((p['ip'],port))
-                    login(s,u,pw,identity,7)
-                    emit('API_CONNECTED',{'router':TARGETS[7][0]})
-                    return job(7,p['ip'],bid+':'+gen,Journal(d/'r81-health-counter.json'),lambda path,fields,q=():read(s,path,fields,q),lambda w:exchange(s,w))
+                def connect():
+                    # Reconnect only through the same identity-checked
+                    # management tunnel, while the same per-router lock is held.
+                    sock=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+                    try:
+                        sock.settimeout(8);sock.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,b'g-auto-v7\0');sock.bind(('10.253.246.1',0));sock.connect((p['ip'],port))
+                        login(sock,u,pw,identity,7)
+                        emit('API_CONNECTED',{'router':TARGETS[7][0]})
+                        return sock
+                    except BaseException:
+                        sock.close();raise
+                args=(7,p['ip'],bid+':'+gen,Journal(d/'r81-health-counter.json'))
+                if session_factory is not None:
+                    with session_factory(connect,exchange) as session:
+                        return job(*args,session,session.write)
+                with connect() as s:
+                    return job(*args,lambda path,fields,q=():read(s,path,fields,q),lambda w:exchange(s,w))
         except (TimeoutError,ConnectionError,OSError):
             if attempt:raise
             emit('RECONNECT',{'router':TARGETS[7][0]});time.sleep(.5)
