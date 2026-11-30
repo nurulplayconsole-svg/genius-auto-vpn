@@ -45,9 +45,9 @@ def classify_ipip_trap(sentence):
     return {'reason':reason,'category':category}
 
 def canary_exchange(s,words):
-    # Only diagnose the new, disabled IPIP add. Preserve the existing
+    # Only diagnose the new, disabled IPIP add/unset. Preserve the existing
     # bounded API transport for every other request, including login.
-    if words[0]!=IPIP+'add':return p.exchange(s,words)
+    if words[0] not in (IPIP+'add',IPIP+'unset'):return p.exchange(s,words)
     end=time.monotonic()+12
     s.settimeout(12);s.sendall(b''.join(exact.encode(len(w.encode()))+w.encode() for w in words)+b'\0')
     rows=[];total=0;traps=[]
@@ -68,7 +68,7 @@ def canary_exchange(s,words):
         if kind=='!empty':continue
         need(kind in ('!re','!done'),'API_RESPONSE')
         if kind=='!done' and traps:
-            emit('IPIP_API_TRAP',{'traps':traps,'raw_message_logged':False})
+            emit('IPIP_API_TRAP',{'operation':words[0].rsplit('/',1)[-1],'traps':traps,'raw_message_logged':False})
             raise ValueError(traps[0]['reason'])
         row={}
         for w in sentence[1:]:
@@ -137,9 +137,9 @@ def objmatch(a,r):
 
 def cleanup_match(a,r):
     if objmatch(a,r):return True
-    # Some versions may ignore an unset add value and supply their default.
-    # Such an object may only be removed if it was attempted, is still
-    # disabled, and all remaining fields and exact identity match.
+    # The new disabled add intentionally omits keepalive (RouterOS 7.24.5
+    # rejects both zero and empty values). The known default is permitted
+    # only for staging/cleanup of an attempted, disabled exact object.
     return bool(a['path']==IPIP and a.get('attempted') and r and
         p.on(r.get('disabled')) and r.get('keepalive') in IPIP_KEEPALIVE_DEFAULT and
         objmatch(a,dict(r,keepalive='')))
@@ -153,6 +153,30 @@ def check(reader,a,enabled=True):
         need(not any(p.switch_set(r,k) for k in ('disabled','invalid')),'OBJECT_INACTIVE')
         if a['path']==IPIP:need(p.off(r.get('disabled')),'IPIP_ENABLED_UNPROVEN')
     return r
+
+def ipip_add_fields(a):
+    need(a['path']==IPIP and a['match'].get('keepalive')=='','IPIP_ADD_INTENT')
+    f=dict(a['match']);del f['keepalive'];f['disabled']='yes'
+    return f
+
+def finish_ipip(reader,call,a,j,journal):
+    # Never send unset to an unowned, active, or ambiguous object. The
+    # attempted journal was persisted before add; persist exact ID again
+    # before this additional write. Cleanup supports either legal stage.
+    row=fieldrow(reader,IPIP,a)
+    need(a.get('attempted') and row and p.on(row.get('disabled')) and
+        cleanup_match(a,row),'IPIP_DISABLED_ADD_IDENTITY')
+    a['id']=row['.id'];journal.save(j)
+    default=row.get('keepalive') in IPIP_KEEPALIVE_DEFAULT
+    emit('IPIP_ADD_READBACK',{'disabled':True,'default_keepalive':default,
+        'already_unset':not default})
+    if default:
+        call(p.cmd(IPIP,'unset',{'.id':a['id'],'value-name':'keepalive'}))
+    row=check(reader,a,False)
+    need(p.on(row.get('disabled')),'IPIP_NOT_DISABLED_AFTER_UNSET')
+    emit('IPIP_DISABLED_READBACK',{'keepalive_unset':True,'disabled':True,
+        'explicit_unset':default})
+    return row
 
 def plan(tag,public,server,address,endpoint,port,listen,source,router,mgmt,target):
     w,t,i=tag+'w',tag+'t',tag+'i';dst=target+'/32';src=source+'/32';wan_src=str(ip.IPv4Interface(address).ip)
@@ -389,7 +413,7 @@ def job(version,peer,binding,base_journal,reader,call):
             step='ADD_'+a['label'];f=dict(a['match'])
             if a['path']==WG:
                 del f['public-key'];f.update({'private-key':private,'disabled':'yes'})
-            if a['path']==IPIP:f['disabled']='yes'
+            if a['path']==IPIP:f=ipip_add_fields(a)
             if a['path'] in MENUS:
                 first=next((r for r in rules(reader,a['path']) if r.get('chain')==f['chain'] and not p.switch_set(r,'dynamic')),None)
                 if first:f['place-before']=first['.id']
@@ -398,9 +422,11 @@ def job(version,peer,binding,base_journal,reader,call):
             rows=call(p.cmd(a['path'],'add',f))
             ret=[r.get('ret') for r in rows if OID.fullmatch(r.get('ret',''))]
             if len(ret)==1:a['id']=ret[0];journal.save(j)
-            r=check(reader,a,False);a['id']=r['.id'];journal.save(j)
+            if a['path']==IPIP:
+                step='UNSET_ipip_keepalive';r=finish_ipip(reader,call,a,j,journal)
+            else:r=check(reader,a,False)
+            a['id']=r['.id'];journal.save(j)
             if a['path'] in (WG,IPIP):need(p.on(r.get('disabled')),'INTERFACE_NOT_DISABLED')
-            if a['path']==IPIP:emit('IPIP_DISABLED_READBACK',{'keepalive_unset':True,'disabled':True})
         step='VERIFY_FENCES'
         w=by['warp']['match']['name'];i=by['ipip']['match']['name'];t=by['table']['match']['name']
         ar=[r for r in p.rows(reader,ADDR,'address,interface,actual-interface') if r.get('interface')==w or r.get('actual-interface')==w]
