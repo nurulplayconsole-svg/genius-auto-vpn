@@ -102,14 +102,60 @@ def checked(reader,a,disabled=None):
                 raise ValueError('OBJECT_INVALID')
     return r
 
-def toggle(j,journal,reader,call,a,disabled):
+def no_admission(reader,j):
+    need(not j['lease_attempted'] and not j['admitted'] and not lease_rows(reader,j),'PREMATURE_LEASE')
+
+def validity_snapshot(reader,a):
+    # The precise object and the independently read ordered rule projection
+    # must agree on owned identity and both show valid + enabled. RouterOS
+    # may briefly expose an invalid state after set; it is never accepted.
+    r=checked(reader,a)
+    forms={'exact':invalid_form(r)}
+    states={'exact_disabled':c.disabled_flag(r)[0]}
+    if a['path'] in c.MENUS:
+        rs=[q for q in c.rules(reader,a['path']) if q.get('.id')==a['id']]
+        need(len(rs)==1,'SETTLE_ORDER_ID')
+        q=rs[0]
+        need(not p.switch_set(q,'dynamic') and all(q.get(k)==a['match'].get(k) for k in ('comment','chain','action')),'SETTLE_ORDER_IDENTITY')
+        forms['order']=invalid_form(q);states['order_disabled']=c.disabled_flag(q)[0]
+    return forms,states
+
+def settled_enabled(reader,j,a):
+    # Only pre-admission callers may wait for a transition. No repeated
+    # writes, no enabling another object and no new customer lease until
+    # every readback has settled. Normal live checks stay strictly immediate.
+    need(a['attempted'] and a['id'] and sum(x is a for x in j['items'])==1,'SETTLE_SCOPE')
+    consecutive=0
+    for i in range(SETTLE_SAMPLES):
+        no_admission(reader,j)
+        forms,states=validity_snapshot(reader,a)
+        need('UNKNOWN' not in forms.values(),'SETTLE_FLAG_UNKNOWN')
+        ready=all(v in ('ABSENT','FALSE') for v in forms.values()) and not any(states.values())
+        consecutive=consecutive+1 if ready else 0
+        emit('OBJECT_SETTLE',{'label':a['label'],'attempt':i+1,'consecutive_valid':consecutive,
+            'flags':forms,'states':states,'customer_admission':False})
+        if consecutive==2:
+            no_admission(reader,j)
+            return
+        if i+1<SETTLE_SAMPLES:time.sleep(1)
+    checked(reader,a,False) # retain exact persistent-invalid diagnostics
+    raise ValueError('OBJECT_SETTLE_UNPROVEN')
+
+def toggle(j,journal,reader,call,a,disabled,settle=False):
     r=checked(reader,a)
     need(a['attempted'] and a['id']==r['.id'] and a['path']!=c.TABLE,'TOGGLE_ID')
+    if settle:
+        need(not disabled and sum(x is a for x in j['items'])==1,'SETTLE_SCOPE')
+        no_admission(reader,j)
     if c.disabled_flag(r)[0] is disabled:
-        checked(reader,a,disabled);return
+        if settle:settled_enabled(reader,j,a)
+        else:checked(reader,a,disabled)
+        return
     j['toggle']={'label':a['label'],'disabled':disabled};journal.save(j)
     call(p.cmd(a['path'],'set',{'.id':r['.id'],'disabled':'yes' if disabled else 'no'}))
-    checked(reader,a,disabled);j.pop('toggle');journal.save(j)
+    if settle:settled_enabled(reader,j,a)
+    else:checked(reader,a,disabled)
+    j.pop('toggle');journal.save(j)
 
 def lease_rows(reader,j):
     tag=j['tag']+'-lease'
@@ -307,6 +353,7 @@ def active_order(reader,j,staged=False,early_only=False):
         # All owned chain entries must be first in their actual effective
         # order. Unknown dynamic rule before any fence fails closed.
         need(c.order_good(live,owned),'ACTIVE_ORDER_'+chain.upper())
+        need(all(invalid_form(r) in ('ABSENT','FALSE') and not p.switch_set(r,'dynamic') for r in live[:len(owned)]),'ACTIVE_ORDER_INVALID_'+chain.upper())
     return True
 
 def unadmitted_warp(reader,j,enabled,armed=(),pending=()):
@@ -475,7 +522,7 @@ def job(version,peer,binding,base,reader,call):
         step='WG_BOOTSTRAP_DISABLED_DEPENDENCIES'
         unadmitted_warp(reader,j,False)
         step='WG_BOOTSTRAP_ENABLE'
-        toggle(j,journal,reader,call,by['warp'],False)
+        toggle(j,journal,reader,call,by['warp'],False,settle=True)
         step='WG_BOOTSTRAP_READBACK'
         unadmitted_warp(reader,j,True)
         need(route_paths(reader,endpoint,target)==main,'MAIN_PATH_DRIFT')
@@ -483,23 +530,23 @@ def job(version,peer,binding,base,reader,call):
             'routes_disabled':True,'mark_disabled':True,'lease_absent':True,'customer_admission':False})
         for label in ('input-guard','output-fence'):
             step='ARM_'+label.upper().replace('-','_')
-            toggle(j,journal,reader,call,by[label],False)
+            toggle(j,journal,reader,call,by[label],False,settle=True)
         step='ARM_PRIVATE_RETURN_GROUP'
         arm_private_group(j,journal,reader,call)
         for label in ('drop-warp-unleased','guard','mark-egress-guard'):
             step='ARM_'+label.upper().replace('-','_')
-            toggle(j,journal,reader,call,by[label],False)
+            toggle(j,journal,reader,call,by[label],False,settle=True)
         step='EARLY_FENCE_ORDER'
         need(not lease_rows(reader,j),'PREMATURE_LEASE');active_order(reader,j,staged=True,early_only=True)
         # The independent input/output and forward fences must be valid
         # before assigning the profile address. NAT is checked only after
         # its sole actual source exists; peer and selection remain off.
         step='ENABLE_ADDRESS'
-        toggle(j,journal,reader,call,by['address'],False)
+        toggle(j,journal,reader,call,by['address'],False,settle=True)
         sole_source(reader,by)
         for label in ('blackhole','nat','mark'):
             step='ARM_'+label.upper().replace('-','_')
-            toggle(j,journal,reader,call,by[label],False)
+            toggle(j,journal,reader,call,by[label],False,settle=True)
         step='ARMED_FENCE_ORDER'
         need(not lease_rows(reader,j),'PREMATURE_LEASE');active_order(reader,j)
         emit('FENCE_STAGE',{'active_order_proven':True,'customer_admission':False,'nat_sole_source_proven':True,'private_return_chain_proven':True})
@@ -507,7 +554,7 @@ def job(version,peer,binding,base,reader,call):
         # independently proven active. Lease remains empty.
         for label in ('route','peer'):
             step='ENABLE_'+label.upper()
-            toggle(j,journal,reader,call,by[label],False)
+            toggle(j,journal,reader,call,by[label],False,settle=True)
         step='ACTIVE_GUARD_AND_ROUTE'
         need(not lease_rows(reader,j),'PREMATURE_LEASE');active_order(reader,j)
         for _ in range(15):
