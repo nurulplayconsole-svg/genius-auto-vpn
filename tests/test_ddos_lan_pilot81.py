@@ -136,7 +136,7 @@ class TestLanPilot(unittest.TestCase):
             self.assertEqual(rows.call_count,3)
             self.assertTrue(all(a.args[0] is reader for a in rows.call_args_list))
         self.assertTrue(self.j['lease_attempted'])
-    def exercise_job(self,fail_pretest=False,invalid_guard=None,foreign_peer=False):
+    def exercise_job(self,fail_pretest=False,invalid_guard=None,foreign_peer=False,transient_group=False,order_only_invalid=False,peer_drift_after_group=False):
         # Execute the real job, grant and expire with a router-like address
         # list and clock. Do not mock expire: both call sites must pass the
         # actual reader and exercise router-local expiration.
@@ -147,7 +147,7 @@ class TestLanPilot(unittest.TestCase):
             if path in (m.c.PEERS,m.c.ADDR,m.c.ROUTE):
                 labels={m.c.PEERS:('peer',),m.c.ADDR:('address',),m.c.ROUTE:('route','blackhole')}[path]
                 rs=[dict(state[label]) for label in labels if label in state]
-                if path==m.c.PEERS and foreign_peer and rs:
+                if path==m.c.PEERS and (foreign_peer or (peer_drift_after_group and state.get('return-drop',{}).get('disabled')=='false')) and rs:
                     rs.append(dict(rs[0],**{'.id':'*FF','disabled':'false'}))
                 if path==m.c.ADDR:
                     for r in rs:r.update({'actual-interface':r['interface'],'vrf':'main'})
@@ -182,9 +182,20 @@ class TestLanPilot(unittest.TestCase):
                 label,row=next((label,r) for label,r in state.items() if r['.id']==fields['.id']);row['disabled']='false' if fields['disabled']=='no' else 'true'
                 events.append(('toggle',label,fields['disabled']))
                 if label==invalid_guard and fields['disabled']=='no':row['invalid']=''
+                if transient_group and label in ('return-drop','return-counter') and fields['disabled']=='no':
+                    row['invalid']='true'
+                if transient_group and label=='return-jump' and fields['disabled']=='no':
+                    for key in ('return-drop','return-counter'):state[key]['invalid']='false'
                 return []
             raise AssertionError(words[0])
         def row(reader,a):return state.get(a['label'])
+        def rules(reader,menu):
+            rs=[dict(r) for r in reversed(list(state.values())) if 'chain' in r]
+            if order_only_invalid:
+                for r in rs:
+                    if r.get('comment','').endswith('-return-drop') and r.get('disabled')=='false':
+                        r['invalid']='true'
+            return rs
         def cleanup(j,*args):
             events.append(('cleanup',j['admitted']))
             if not fail_pretest:
@@ -204,7 +215,7 @@ class TestLanPilot(unittest.TestCase):
             stack.enter_context(patch.object(m.p,'rows',side_effect=router_rows))
             stack.enter_context(patch.object(m.p,'exact_projection',side_effect=lambda *a:dict(state['warp'],type='wg',running='true')))
             stack.enter_context(patch.object(m.c,'foreign',return_value={k:[] for k in m.c.MENUS}))
-            stack.enter_context(patch.object(m.c,'rules',side_effect=lambda reader,menu:[dict(r) for r in reversed(list(state.values())) if 'chain' in r]))
+            stack.enter_context(patch.object(m.c,'rules',side_effect=rules))
             stack.enter_context(patch.object(m.s,'row',side_effect=row))
             stack.enter_context(patch.object(m.s,'add_fields',side_effect=lambda a,private,reader:a['match']))
             stack.enter_context(patch.object(m,'active_order',return_value=True))
@@ -288,18 +299,49 @@ class TestLanPilot(unittest.TestCase):
         for r in ({'chain':TAG+'r'},{'chain':'forward','jump-target':TAG+'r','disabled':'true'}):
             with patch.object(m.c,'rules',return_value=[r]),self.assertRaisesRegex(ValueError,'COLLISION'):
                 m.private_chain_absent(Mock(),TAG)
+    def test_private_chain_live_order_invalid_rejected(self):
+        rs=[self.row(self.by[k]) for k in ('return-jump','return-counter','return-drop')]
+        rs[2]['invalid']='true'
+        with patch.object(m.c,'rules',return_value=rs),patch.object(m.s,'row',side_effect=lambda reader,a:self.row(a)),self.assertRaisesRegex(ValueError,'PRIVATE_RETURN_ORDER_INVALID'):
+            m.private_chain_proof(Mock(),self.j,False)
     def test_private_chain_wrong_state(self):
         rs=[self.row(self.by[k]) for k in ('return-jump','return-counter','return-drop')]
         rs[1]['disabled']='true'
         with patch.object(m.c,'rules',return_value=rs),patch.object(m.s,'row',side_effect=lambda reader,a:next(r for r in rs if r['.id']==a['id'])),self.assertRaisesRegex(ValueError,'PRIVATE_RETURN_CHAIN_STATE'):
             m.private_chain_proof(Mock(),self.j,False)
-    def test_invalid_private_return_blocks_jump_peer_and_admission(self):
-        for label in ('return-drop','return-counter'):
+    def test_invalid_private_return_blocks_address_peer_and_admission(self):
+        for label in m.RETURN_GROUP:
             result,events,messages,saved=self.exercise_job(invalid_guard=label)
             self.assertFalse(result)
-            self.assertFalse(any(e[0]=='toggle' and e[1] in ('return-jump','address','peer','mark','route') for e in events))
+            self.assertTrue(any(e[0]=='toggle' and e[1]=='return-jump' for e in events))
+            self.assertFalse(any(e[0]=='toggle' and e[1] in ('address','peer','mark','route') for e in events))
             self.assertEqual([e for e in events if e[0]=='grant'],[('grant',8)])
             self.assertEqual(dict(messages)['INVALID_OBJECT']['label'],label)
+            self.assertEqual(dict(messages)['REVIEW'],{'reason':'OBJECT_INVALID','stage':'ARM_PRIVATE_RETURN_GROUP'})
+            self.assertEqual(len([k for k,_ in messages if k=='RETURN_GROUP_SETTLE']),m.SETTLE_SAMPLES)
+    def test_disconnected_group_transient_invalid_resolves(self):
+        result,events,messages,saved=self.exercise_job(transient_group=True)
+        self.assertTrue(result)
+        stages=[d for k,d in messages if k=='RETURN_GROUP_STAGE']
+        self.assertEqual(stages[0]['flags']['return-drop']['exact'],'TRUE')
+        self.assertEqual(stages[-1]['flags']['return-drop']['exact'],'FALSE')
+        self.assertTrue(all(d['peer_disabled'] and not d['customer_admission'] for d in stages))
+        self.assertEqual(len([k for k,_ in messages if k=='RETURN_GROUP_SETTLE']),2)
+        self.assertTrue(dict(messages)['RETURN_GROUP_VALID']['all_valid'])
+        self.assertEqual([e for e in events if e[0]=='grant'],[('grant',8),('grant',60)])
+    def test_group_order_projection_invalid_blocks_admission(self):
+        result,events,messages,saved=self.exercise_job(order_only_invalid=True)
+        self.assertFalse(result)
+        self.assertEqual(dict(messages)['REVIEW'],{'reason':'PRIVATE_RETURN_GROUP_INVALID','stage':'ARM_PRIVATE_RETURN_GROUP'})
+        self.assertFalse(any(e[0]=='toggle' and e[1] in ('address','peer','mark','route') for e in events))
+    def test_group_peer_drift_blocks_before_jump(self):
+        result,events,messages,saved=self.exercise_job(peer_drift_after_group=True)
+        self.assertFalse(result)
+        self.assertEqual(dict(messages)['REVIEW'],{'reason':'WG_BOOTSTRAP_PEER','stage':'ARM_PRIVATE_RETURN_GROUP'})
+        self.assertFalse(any(e[0]=='toggle' and e[1] in ('return-jump','address','peer','mark','route') for e in events))
+    def test_unknown_flag_not_normalized(self):
+        for r,want in (({},'ABSENT'),({'invalid':'false'},'FALSE'),({'invalid':''},'PRESENT_FLAG'),({'invalid':'true'},'TRUE'),({'invalid':'other'},'UNKNOWN')):
+            self.assertEqual(m.invalid_form(r),want)
     def test_legacy_journal_still_validates_and_cleans(self):
         j=dict(self.j,route_mode=m.LEGACY_MODE,items=m.legacy_plan(TAG,*ARGS))
         for i,a in enumerate(j['items']):a['id']='*'+format(i+1,'X');a['attempted']=True
