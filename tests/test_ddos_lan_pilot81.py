@@ -132,7 +132,7 @@ class TestLanPilot(unittest.TestCase):
             self.assertEqual(rows.call_count,3)
             self.assertTrue(all(a.args[0] is reader for a in rows.call_args_list))
         self.assertTrue(self.j['lease_attempted'])
-    def exercise_job(self,fail_pretest=False):
+    def exercise_job(self,fail_pretest=False,invalid_guard=None,foreign_peer=False):
         # Execute the real job, grant and expire with a router-like address
         # list and clock. Do not mock expire: both call sites must pass the
         # actual reader and exercise router-local expiration.
@@ -140,6 +140,15 @@ class TestLanPilot(unittest.TestCase):
         def sleep(n):clock[0]+=n
         def router_rows(reader,path,fields,q=()):
             if path==m.c.WG:return []
+            if path in (m.c.PEERS,m.c.ADDR,m.c.ROUTE):
+                labels={m.c.PEERS:('peer',),m.c.ADDR:('address',),m.c.ROUTE:('route','blackhole')}[path]
+                rs=[dict(state[label]) for label in labels if label in state]
+                if path==m.c.PEERS and foreign_peer and rs:
+                    rs.append(dict(rs[0],**{'.id':'*FF','disabled':'false'}))
+                if path==m.c.ADDR:
+                    for r in rs:r.update({'actual-interface':r['interface'],'vrf':'main'})
+                return rs
+            if path in ('/interface/bridge/port/','/ip/hotspot/','/routing/rule/','/interface/list/member/'):return []
             if path==m.AL:
                 if lease[0] is None:return []
                 tag,end=lease[0]
@@ -166,8 +175,9 @@ class TestLanPilot(unittest.TestCase):
                 if path!=m.c.TABLE:state[label]['disabled']='true'
                 return []
             if op=='set':
-                row=next(r for r in state.values() if r['.id']==fields['.id']);row['disabled']='false' if fields['disabled']=='no' else 'true'
-                events.append(('toggle',fields['disabled']))
+                label,row=next((label,r) for label,r in state.items() if r['.id']==fields['.id']);row['disabled']='false' if fields['disabled']=='no' else 'true'
+                events.append(('toggle',label,fields['disabled']))
+                if label==invalid_guard and fields['disabled']=='no':row['invalid']=''
                 return []
             raise AssertionError(words[0])
         def row(reader,a):return state.get(a['label'])
@@ -188,6 +198,7 @@ class TestLanPilot(unittest.TestCase):
             stack.enter_context(patch.object(m,'route_paths',return_value=['outer','target']))
             stack.enter_context(patch.object(m.p,'pub',return_value=K))
             stack.enter_context(patch.object(m.p,'rows',side_effect=router_rows))
+            stack.enter_context(patch.object(m.p,'exact_projection',side_effect=lambda *a:dict(state['warp'],type='wg',running='true')))
             stack.enter_context(patch.object(m.c,'foreign',return_value={k:[] for k in m.c.MENUS}))
             stack.enter_context(patch.object(m.s,'row',side_effect=row))
             stack.enter_context(patch.object(m.s,'add_fields',side_effect=lambda a,private,reader:a['match']))
@@ -224,4 +235,39 @@ class TestLanPilot(unittest.TestCase):
         self.assertFalse(any(x[0]=='toggle' for x in events))
         self.assertEqual(dict(messages)['REVIEW'],{'stage':'LEASE_PRETEST_EXPIRY','reason':'LEASE_PRETEST_NOT_EXPIRED'})
         self.assertNotIn('LIVE_ADMISSION',dict(messages))
+    def test_bootstrap_uses_unconnected_interface_before_fences(self):
+        result,events,messages,saved=self.exercise_job()
+        self.assertTrue(result)
+        self.assertEqual([e for e in events if e[0]=='toggle'][:2],
+            [('toggle','warp','no'),('toggle','input-guard','no')])
+        order=[e[1] for e in events if e[0]=='toggle']
+        self.assertLess(order.index('output-fence'),order.index('address'))
+        self.assertLess(order.index('address'),order.index('nat'))
+        self.assertLess(order.index('mark'),order.index('peer'))
+        self.assertLess(order.index('route'),order.index('peer'))
+        self.assertEqual(dict(messages)['WG_BOOTSTRAP']['customer_admission'],False)
+        self.assertTrue(dict(messages)['FENCE_STAGE']['nat_sole_source_proven'])
+    def test_invalid_fence_blocks_address_peer_and_admission(self):
+        result,events,messages,saved=self.exercise_job(invalid_guard='mark-egress-guard')
+        self.assertFalse(result)
+        self.assertEqual([e for e in events if e[0]=='grant'],[('grant',8)])
+        self.assertNotIn('LIVE_ADMISSION',dict(messages))
+        self.assertFalse(any(e[0]=='toggle' and e[1] in ('address','peer','mark','route') for e in events))
+        self.assertEqual(dict(messages)['INVALID_OBJECT']['label'],'mark-egress-guard')
+        self.assertEqual(dict(messages)['INVALID_OBJECT']['invalid_form'],'PRESENT_FLAG')
+        self.assertEqual(dict(messages)['REVIEW'],{'stage':'ARM_MARK_EGRESS_GUARD','reason':'OBJECT_INVALID'})
+    def test_foreign_peer_blocks_bootstrap(self):
+        result,events,messages,saved=self.exercise_job(foreign_peer=True)
+        self.assertFalse(result)
+        self.assertFalse(any(e[0]=='toggle' for e in events))
+        self.assertEqual(dict(messages)['REVIEW'],{'stage':'WG_BOOTSTRAP_DISABLED_DEPENDENCIES','reason':'WG_BOOTSTRAP_PEER'})
+    def test_invalid_flag_unrecognized_not_valid(self):
+        a=self.by['guard']
+        for val in ('','true','yes','unknown'):
+            with patch.object(m.s,'row',return_value=dict(self.row(a),invalid=val)),patch.object(m,'emit') as emit,self.assertRaisesRegex(ValueError,'OBJECT_INVALID'):
+                m.checked(Mock(),a,False)
+            self.assertEqual(emit.call_args.args[1]['label'],'guard')
+        for val in ('false','no'):
+            with patch.object(m.s,'row',return_value=dict(self.row(a),invalid=val)):
+                m.checked(Mock(),a,False)
 if __name__=='__main__':unittest.main()
