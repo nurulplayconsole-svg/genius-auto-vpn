@@ -1,4 +1,4 @@
-import base64, copy, io, ipaddress, json, os, sys, tempfile, types, unittest
+import base64, contextlib, copy, io, ipaddress, json, os, sys, tempfile, types, unittest
 from pathlib import Path
 from contextlib import ExitStack
 from unittest.mock import Mock,patch
@@ -74,6 +74,92 @@ class TestLanPilot(unittest.TestCase):
         call=Mock()
         with patch.object(m,'lease_rows',return_value=[self.lease(comment='foreign')]),self.assertRaises(ValueError):m.revoke(self.j,Mock(),Mock(),call)
         call.assert_not_called()
+    def test_zero_timeout_saved_exact_lease_is_cleanup_only(self):
+        self.j.update(lease_attempted=True,lease_id='*99')
+        row=self.lease(timeout='00:00:00')
+        self.assertFalse(m.lease_identity(self.j,row,60))
+        self.assertTrue(m.lease_cleanup_identity(self.j,row))
+        with patch.object(m,'lease_rows',side_effect=[[row],[]]):
+            call=Mock();m.revoke(self.j,Mock(),Mock(),call)
+            call.assert_called_once_with(['/ip/firewall/address-list/remove','=.id=*99'])
+        self.assertFalse(self.j['lease_attempted'])
+
+    def test_unrecognized_timeout_requires_recorded_id_for_cleanup(self):
+        row=self.lease(timeout='unknown')
+        self.j.update(lease_attempted=True,lease_id=None)
+        self.assertFalse(m.lease_cleanup_identity(self.j,row))
+        self.j['lease_id']='*99'
+        self.assertTrue(m.lease_cleanup_identity(self.j,row))
+        self.assertFalse(m.lease_identity(self.j,row,60))
+
+    def test_cleanup_identity_rejects_static_mismatched_or_unknown_flags(self):
+        self.j.update(lease_attempted=True,lease_id='*99')
+        for drift in ({'dynamic':'false'},{'.id':'*98'},{'comment':'foreign'},{'address':'8.8.8.0/24'},{'invalid':'unknown'},{'disabled':'true'}):
+            r=self.lease(timeout='0s',**drift)
+            self.assertFalse(m.lease_cleanup_identity(self.j,r),drift)
+
+    def test_expiry_final_fresh_session_can_confirm_absence(self):
+        self.j.update(lease_attempted=True,lease_id='*99')
+        reader=m.PilotAPI(Mock(),Mock());now=[0]
+        with patch.object(m.time,'monotonic',side_effect=lambda:now[0]),patch.object(m.time,'sleep',side_effect=lambda x:now.__setitem__(0,now[0]+x)),patch.object(m,'lease_rows',side_effect=[[self.lease(timeout='0s')],[]]),patch.object(reader,'refresh') as refresh,patch.object(m,'emit'):
+            self.assertTrue(m.expire(self.j,Mock(),reader,1))
+            refresh.assert_called_once()
+        self.assertFalse(self.j['lease_attempted'])
+
+    def test_zero_timeout_present_after_reconnect_is_not_expired(self):
+        self.j.update(lease_attempted=True,lease_id='*99')
+        reader=m.PilotAPI(Mock(),Mock());now=[0]
+        with patch.object(m.time,'monotonic',side_effect=lambda:now[0]),patch.object(m.time,'sleep',side_effect=lambda x:now.__setitem__(0,now[0]+x)),patch.object(m,'lease_rows',return_value=[self.lease(timeout='0s')]),patch.object(reader,'refresh') as refresh,patch.object(m,'emit') as emit:
+            self.assertFalse(m.expire(self.j,Mock(),reader,1))
+            refresh.assert_called_once()
+            self.assertEqual(emit.call_args.args[0],'LEASE_EXPIRY_REVIEW')
+            self.assertEqual(emit.call_args.args[1]['timeout_class'],'ZERO')
+        self.assertTrue(self.j['lease_attempted'])
+
+    def test_recovery_job_exact_cleanup_no_grant_or_new_plan(self):
+        with tempfile.TemporaryDirectory() as d:
+            journal=Mock(path=Path(d)/'journal');journal.load.return_value=self.j
+            with patch.object(m,'Journal',return_value=journal),patch.object(m,'cleanup') as cleanup,patch.object(m,'grant') as grant,patch.object(m,'emit'):
+                reader=Mock();call=Mock()
+                self.assertTrue(m.recovery_job(7,m.c.PEER,'b',Mock(path=Path(d)/'base'),reader,call))
+                cleanup.assert_called_once_with(self.j,journal,'b',reader,call)
+                grant.assert_not_called();call.assert_not_called()
+
+    def test_recovery_root_requires_no_warp_profile_dns_or_feed(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            base=Path(workspace);source=base/'source';source.mkdir()
+            stage=base/'stage';stage.mkdir()
+            proc=Mock(stdout=[m.RECOVERY_MARKER+'\n']);proc.wait.return_value=0
+            launch=Mock();launch.__enter__=Mock(return_value=proc);launch.__exit__=Mock(return_value=False)
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(m,'HERE',source))
+                stack.enter_context(patch.object(m.os,'geteuid',return_value=0))
+                stack.enter_context(patch.object(m,'v7',return_value=[(None,'OPSS',m.c.PEER,m.c.DEV,1)]))
+                stack.enter_context(patch.object(m,'route_ok',return_value=True))
+                stack.enter_context(patch.object(m.p,'profile_lock',return_value=contextlib.nullcontext()))
+                stack.enter_context(patch.object(m.p,'check_profile_journals'))
+                stack.enter_context(patch.object(m.tempfile,'TemporaryDirectory',return_value=contextlib.nullcontext(str(stage))))
+                fire=stack.enter_context(patch.object(m.subprocess,'Popen',return_value=launch))
+                profile=stack.enter_context(patch.object(m,'safe_profile'))
+                dns=stack.enter_context(patch.object(m,'resolve4'))
+                feed=stack.enter_context(patch.object(m.pre,'readjson'))
+                m.root(recovery=True)
+                args=fire.call_args.args[0]
+                self.assertEqual(args[-1],'--recovery-worker')
+                self.assertFalse(any('warp-profile' in x for x in args))
+                self.assertTrue(any('monitor-key' in x for x in args))
+                profile.assert_not_called();dns.assert_not_called();feed.assert_not_called()
+
+    def test_recovery_requires_original_journal_and_binding(self):
+        journal=Mock();journal.load.return_value=None
+        with patch.object(m,'Journal',return_value=journal),patch.object(m,'cleanup') as cleanup:
+            with self.assertRaisesRegex(ValueError,'RECOVERY_JOURNAL_ABSENT'):
+                m.recovery_job(7,m.c.PEER,'b',Mock(path=Path('/tmp/base')),Mock(),Mock())
+            journal.load.return_value=self.j
+            with self.assertRaisesRegex(ValueError,'JOURNAL_BINDING'):
+                m.recovery_job(7,m.c.PEER,'wrong',Mock(path=Path('/tmp/base')),Mock(),Mock())
+            cleanup.assert_not_called()
+
     def test_active_and_disabled_identity(self):
         for a in self.items:
             self.assertTrue(m.identity(a,self.row(a)),a['label'])

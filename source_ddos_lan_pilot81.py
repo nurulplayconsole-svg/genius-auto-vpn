@@ -17,6 +17,7 @@ HERE=Path(__file__).resolve().parent
 LEGACY_MODE='BOUNDED_LAN_WARP_PILOT'
 MODE='BOUNDED_LAN_WARP_PILOT_V2'
 MARKER='RESULT=R81_OPSS_BOUNDED_LAN_WARP_PILOT_COMPLETE'
+RECOVERY_MARKER='RESULT=R81_OPSS_LAN_WARP_EXACT_RECOVERY_PASS'
 AL=policy.AL
 TTL=60
 RETURN_GROUP=('return-drop','return-counter','return-jump')
@@ -163,15 +164,36 @@ def lease_rows(reader,j):
     need(all(r.get('list')==tag for r in rs) and len(rs)<=1,'LEASE_LIST_COLLISION')
     return rs
 
-def lease_identity(j,r,limit):
+def lease_fields_identity(j,r):
+    # Independent of timeout: removing a previously read-back exact
+    # dynamic row is different from proving a live auto-expiring lease.
     try:
-        return (OID.fullmatch(r.get('.id','')) and
+        return bool(OID.fullmatch(r.get('.id','')) and
             (j['lease_id'] is None or r['.id']==j['lease_id']) and
             r.get('list')==j['tag']+'-lease' and r.get('comment')==j['tag']+'-lease' and
             ip.IPv4Network(r.get('address'),strict=False)==ip.IPv4Network(j['args'][-1]+'/32') and
-            p.switch_set(r,'dynamic') and not any(p.switch_set(r,k) for k in ('disabled','invalid')) and
-            0<p.age_seconds(r.get('timeout'))<=limit)
+            p.switch_set(r,'dynamic') and all(r.get(k) in (None,'false','no') for k in ('disabled','invalid')))
     except (TypeError,ValueError):return False
+
+def lease_identity(j,r,limit):
+    age=p.age_seconds(r.get('timeout'))
+    return lease_fields_identity(j,r) and age is not None and 0<age<=limit
+
+def lease_cleanup_identity(j,r):
+    # A lost add acknowledgement (no ID) still needs a strictly valid TTL.
+    # A saved, previously verified ID may be revoked even if it now reports
+    # timeout=0 or an unrecognized timeout. This never proves expiry.
+    return (lease_identity(j,r,TTL) or
+            bool(j.get('lease_id') and lease_fields_identity(j,r)))
+
+def lease_observation(j,r):
+    age=p.age_seconds(r.get('timeout'))
+    kind='UNKNOWN' if age is None else 'ZERO' if age==0 else 'POSITIVE_BOUNDED' if 0<age<=TTL else 'OUT_OF_BOUND'
+    return {'present':True,'recorded_id':bool(j.get('lease_id')),
+        'id_matches':bool(j.get('lease_id') and j['lease_id']==r.get('.id')),
+        'dynamic':p.switch_set(r,'dynamic'),'exact_fields':lease_fields_identity(j,r),
+        'timeout_class':kind,'cleanup_identity':lease_cleanup_identity(j,r),
+        'admitted':j['admitted']}
 
 def grant(j,journal,reader,call,ttl):
     need(ttl in (8,TTL) and not j['lease_attempted'] and not lease_rows(reader,j),'LEASE_NOT_EMPTY')
@@ -183,17 +205,29 @@ def grant(j,journal,reader,call,ttl):
 
 def expire(j,journal,reader,seconds):
     end=time.monotonic()+seconds
+    def clear():
+        j['lease_attempted']=False;j['lease_id']=None;j['admitted']=False;journal.save(j)
+        return True
+    rs=[]
     while time.monotonic()<end:
-        if not lease_rows(reader,j):
-            j['lease_attempted']=False;j['lease_id']=None;j['admitted']=False;journal.save(j)
-            return True
+        rs=lease_rows(reader,j)
+        if not rs:return clear()
         time.sleep(1)
+    # An old management session must not be the only evidence of a
+    # lingering timeout row; one fresh authenticated read under same lock.
+    # Never extend/renew the lease and never treat timeout=0 as absence.
+    if isinstance(reader,PilotAPI):
+        reader.refresh()
+        rs=lease_rows(reader,j)
+        emit('LEASE_EXPIRY_FINAL_READ',{'fresh_authenticated_session':True,'remaining':len(rs)})
+        if not rs:return clear()
+    if rs:emit('LEASE_EXPIRY_REVIEW',lease_observation(j,rs[0]))
     return False
 
 def revoke(j,journal,reader,call):
     rs=lease_rows(reader,j)
     if rs:
-        need(j['lease_attempted'] and lease_identity(j,rs[0],TTL),'LEASE_CLEANUP_IDENTITY')
+        need(j['lease_attempted'] and lease_cleanup_identity(j,rs[0]),'LEASE_CLEANUP_IDENTITY')
         try:call(p.cmd(AL,'remove',{'.id':rs[0]['.id']}))
         except ValueError:
             if lease_rows(reader,j):raise
@@ -502,7 +536,8 @@ def cleanup(j,journal,binding,reader,call):
     # expire. Never disable any safety fence while the selector is live.
     if j['lease_attempted']:
         rs=lease_rows(reader,j)
-        if rs and not lease_identity(j,rs[0],TTL):
+        if rs:emit('LEASE_CLEANUP_OBSERVATION',lease_observation(j,rs[0]))
+        if rs and not lease_cleanup_identity(j,rs[0]):
             # An unexpected static entry is never removed as a lease. The
             # exact owned mark can still be disabled to halt admission.
             a=by['mark']
@@ -719,38 +754,60 @@ def job(version,peer,binding,base,reader,call):
         if not interrupted:cleanup(j,journal,binding,reader,call)
     return good
 
-def worker():
-    exact.TARGETS[7]=('OPSS',c.PEER,'unused');exact.exchange=p.exchange;exact.retry_lock=p.pilot_lock
-    need(exact.run_v7(job,session_factory=PilotAPI),'PILOT_REVIEW')
-    print(MARKER,flush=True)
+def recovery_job(version,peer,binding,base,reader,call):
+    need(version==7 and peer==c.PEER,'OPSS_ONLY')
+    journal=Journal(base.path.with_name('r81-warp-router-pilot.json'))
+    old=journal.load()
+    need(old is not None,'RECOVERY_JOURNAL_ABSENT')
+    need(old.get('route_mode') in (MODE,LEGACY_MODE),'RECOVERY_JOURNAL_MODE')
+    validate(old,binding)
+    emit('RECOVERY_START',{'journal_present':True,'lease_attempted':old['lease_attempted'],
+        'admitted':old['admitted'],'objects':len(old['items'])})
+    cleanup(old,journal,binding,reader,call)
+    need(not journal.path.exists(),'RECOVERY_JOURNAL_REMAINING')
+    emit('RECOVERY_ONLY',True)
+    return True
 
-def root():
+def worker(recovery=False):
+    exact.TARGETS[7]=('OPSS',c.PEER,'unused');exact.exchange=p.exchange;exact.retry_lock=p.pilot_lock
+    need(exact.run_v7(recovery_job if recovery else job,session_factory=PilotAPI),'PILOT_REVIEW')
+    print(RECOVERY_MARKER if recovery else MARKER,flush=True)
+
+def root(recovery=False):
     need(os.geteuid()==0,'ROOT_REQUIRED')
-    cfg=safe_profile();endpoint=resolve4(cfg['Peer']['Endpoint'].rsplit(':',1)[0].strip('[]'));target=resolve4(c.HOST)
+    # Recovery must not depend on external DNS, current policy, or WARP
+    # private credentials. It uses only the original owned journal.
+    if not recovery:
+        cfg=safe_profile();endpoint=resolve4(cfg['Peer']['Endpoint'].rsplit(':',1)[0].strip('[]'));target=resolve4(c.HOST)
+        feed=pre.readjson(FEED)['destinations'];pre.net4(feed)
     rows=[r for r in v7() if r[1:4]==('OPSS',c.PEER,c.DEV) and r[4] is not None and r[4]<180]
     need(len(rows)==1 and route_ok(7,c.PEER,c.DEV),'TARGET_NOT_READY')
-    feed=pre.readjson(FEED)['destinations'];pre.net4(feed)
     with p.profile_lock():
         p.check_profile_journals()
         with tempfile.TemporaryDirectory(prefix='genius-ddos-lan-pilot-',dir='/run') as tmp:
             d=Path(tmp);d.chmod(0o755)
             for f in HERE.glob('*.py'):shutil.copyfile(f,d/f.name);(d/f.name).chmod(0o644)
-            (d/'lan-pilot.json').write_text(json.dumps(dict(endpoint=endpoint,target=target,ports=port_config81.current_ports(),feed=feed)));(d/'lan-pilot.json').chmod(0o644)
-            args=['systemd-run','--quiet','--wait','--pipe','--collect','--property=User=geniusautovpn5','--property=Group=geniusautovpn5','--property=NoNewPrivileges=yes','--property=ProtectSystem=strict','--property=ProtectHome=yes','--property=PrivateTmp=yes','--property=ReadWritePaths=/var/lib/genius-auto-vpn-r18','--property=LoadCredential=monitor-key:/etc/genius-auto-vpn-r18/monitor.key','--property=LoadCredential=warp-profile:'+str(PROFILE),'--property=RuntimeMaxSec=1200s','/usr/bin/python3','-B',str(d/Path(__file__).name),'--worker']
+            if not recovery:
+                (d/'lan-pilot.json').write_text(json.dumps(dict(endpoint=endpoint,target=target,ports=port_config81.current_ports(),feed=feed)));(d/'lan-pilot.json').chmod(0o644)
+            args=['systemd-run','--quiet','--wait','--pipe','--collect','--property=User=geniusautovpn5','--property=Group=geniusautovpn5','--property=NoNewPrivileges=yes','--property=ProtectSystem=strict','--property=ProtectHome=yes','--property=PrivateTmp=yes','--property=ReadWritePaths=/var/lib/genius-auto-vpn-r18','--property=LoadCredential=monitor-key:/etc/genius-auto-vpn-r18/monitor.key','--property=RuntimeMaxSec=1200s']
+            if not recovery:args+=['--property=LoadCredential=warp-profile:'+str(PROFILE)]
+            args+=['/usr/bin/python3','-B',str(d/Path(__file__).name),'--recovery-worker' if recovery else '--worker']
             with subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,bufsize=1) as proc:
                 passed=False
                 for line in proc.stdout:
                     line=line.rstrip('\r\n')
-                    if host_policy_reply(line,target,proc.stdin):continue
+                    if not recovery and host_policy_reply(line,target,proc.stdin):continue
                     if line.startswith(('R81_DDOS_LAN_PILOT_','R81_DDOS_PRODUCTION_STAGE_','R81_WARP_ROUTER_LOCK_','R81_WARP_ROUTER_PROFILE_','R81_WARP_ROUTER_DEPENDENCIES=','R81_EXACT_CLEANUP_API_CONNECTED=','R81_EXACT_CLEANUP_RECONNECT=','RESULT=')):print(line,flush=True)
-                    passed|=line==MARKER
+                    passed|=line==(RECOVERY_MARKER if recovery else MARKER)
                 need(proc.wait(timeout=15)==0 and passed,'PILOT_REVIEW')
 
 if __name__=='__main__':
     os.umask(0o077)
     try:
-        if sys.argv[1:]==['--worker']:worker()
-        else:need(sys.argv[1:]==['--pilot'],'EXPLICIT_PILOT_REQUIRED');root()
+        if sys.argv[1:] in (['--worker'],['--recovery-worker']):worker(sys.argv[1:]==['--recovery-worker'])
+        else:
+            need(sys.argv[1:] in (['--pilot'],['--recover']),'EXPLICIT_PILOT_REQUIRED')
+            root(sys.argv[1:]==['--recover'])
     except Exception as e:emit('REVIEW',code(e));sys.exit(1)
     finally:
-        if '--worker' not in sys.argv:print('PERMANENT_DDOS_ACTIVATION=NO; EXISTING_RULE_EDITS=0; VPS_FIREWALL_WRITES=0; VPN_SERVICE_RESTARTS=0; IPV6_CONFIGURATION_WRITES=0; NEW_WARP_REGISTRATIONS=0',flush=True)
+        if not any(x in sys.argv for x in ('--worker','--recovery-worker')):print('PERMANENT_DDOS_ACTIVATION=NO; EXISTING_RULE_EDITS=0; VPS_FIREWALL_WRITES=0; VPN_SERVICE_RESTARTS=0; IPV6_CONFIGURATION_WRITES=0; NEW_WARP_REGISTRATIONS=0',flush=True)
