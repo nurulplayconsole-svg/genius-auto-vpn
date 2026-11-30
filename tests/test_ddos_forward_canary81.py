@@ -142,4 +142,86 @@ class TestCanary(unittest.TestCase):
     def test_rule_order_intent(self):
         for path,chain,first in [(m.FILTER,'forward','send'),(m.FILTER,'input','allow-outer'),(m.MANGLE,'prerouting','mark')]:
             self.assertEqual(next(a for a in reversed(self.items) if a['path']==path and a['match']['chain']==chain)['label'],first)
+    def order_fixture(self):
+        rows={menu:[] for menu in m.MENUS}
+        for n,a in enumerate(self.items,1):
+            a.update(id='*%X'%n,attempted=a['path'] not in (m.ADDR,m.ROUTE))
+        for menu,chain,owned in m.fence_groups(self.items):
+            rows[menu].extend(dict(a['match'],**{'.id':a['id'],'disabled':'false'}) for a in owned)
+        return rows
+    def test_input_dynamic_exact_other_ingress_disjoint_only_remaining(self):
+        remaining=[self.by['drop-test-input']]
+        names={TAG+'w',TAG+'i',ARGS[8],'LAN'}
+        row={'in-interface':'LAN','action':'accept'}
+        self.assertTrue(m.input_disjoint(row,remaining,names))
+        self.assertFalse(m.input_disjoint(row,remaining+[self.by['drop-spoof']],names))
+        self.assertTrue(m.input_disjoint(dict(row,protocol='tcp'),remaining+[self.by['drop-spoof']],names))
+        for x in ('!LAN',TAG+'i','UNKNOWN',''):
+            self.assertFalse(m.input_disjoint(dict(row,**{'in-interface':x}),remaining,names))
+        self.assertFalse(m.input_disjoint(dict(row,invalid='true'),remaining,names))
+    def test_input_dynamic_prefix_proof(self):
+        rows=self.order_fixture()
+        owned=next(a for p,c,a in m.fence_groups(self.items) if p==m.FILTER and c=='input')
+        rs=[r for r in rows[m.FILTER] if r['chain']=='input']
+        row={'.id':'*F0','chain':'input','action':'accept','in-interface':'LAN','dynamic':'true'}
+        with patch.object(m,'rules',return_value=rs[:3]+[row]+rs[3:]):
+            live=m.effective_rows(None,m.FILTER,'input',owned,self.by,False,(False,{TAG+'w',TAG+'i',ARGS[8],'LAN'}))
+            self.assertTrue(m.order_good(live,owned))
+        # Same row above spoof guard has insufficient proof.
+        with patch.object(m,'rules',return_value=[row]+rs):
+            live=m.effective_rows(None,m.FILTER,'input',owned,self.by,False,(False,{TAG+'w',TAG+'i',ARGS[8],'LAN'}))
+            self.assertFalse(m.order_good(live,owned))
+    def run_order_fixture(self,kind):
+        rows=self.order_fixture()
+        inp=[r for r in rows[m.FILTER] if r['chain']=='input']
+        foreign={'.id':'*F0','chain':'input','action':'accept','comment':'private unrelated'}
+        if kind=='dynamic':foreign['dynamic']='true'
+        rest=[r for r in rows[m.FILTER] if r['chain']!='input']
+        rows[m.FILTER]=rest+inp[:3]+[foreign]+inp[3:]
+        if kind=='reverse':rows[m.FILTER]=rest+list(reversed(inp))+[foreign]
+        baseline={menu:[r['.id'] for r in rs if r['.id']=='*F0' and kind!='dynamic'] for menu,rs in rows.items()}
+        def check(reader,a,enabled=True):
+            return dict(a['match'],**{'.id':a['id'],'disabled':'false' if a['path'] in m.MENUS else 'true'})
+        def move(words):
+            menu=words[0].removesuffix('move')
+            self.assertTrue(words[0].endswith('move'))
+            a=words[1].split('=',2)[2];b=words[2].split('=',2)[2]
+            self.assertIn(a,{x['id'] for x in self.items if x['path']==menu})
+            r=next(r for r in rows[menu] if r['.id']==a);dest=next(r for r in rows[menu] if r['.id']==b)
+            self.assertEqual(r['chain'],dest['chain'])
+            self.assertFalse(m.p.switch_set(dest,'dynamic'))
+            rows[menu].remove(r);rows[menu].insert(rows[menu].index(dest),r)
+        call=Mock(side_effect=move)
+        with patch.object(m,'rules',side_effect=lambda reader,menu:rows[menu].copy()),patch.object(m,'check',side_effect=check),patch.object(m,'fence_context',return_value=(False,set())),patch.object(m,'emit'):
+            if kind=='dynamic':
+                with self.assertRaisesRegex(ValueError,'GUARD_DYNAMIC_ORDER_UNPROVEN'):m.stage_order(None,call,self.items,baseline)
+                call.assert_not_called()
+            else:
+                self.assertTrue(m.stage_order(None,call,self.items,baseline))
+                self.assertGreater(call.call_count,0)
+                self.assertEqual(m.foreign(None,self.items),baseline)
+                self.assertEqual([r['.id'] for r in rows[m.FILTER] if r['chain']=='input'],[r['.id'] for r in inp]+['*F0'])
+    def test_repair_static_interleave(self):self.run_order_fixture('static')
+    def test_repair_reverse_order(self):self.run_order_fixture('reverse')
+    def test_unknown_dynamic_never_moved(self):self.run_order_fixture('dynamic')
+    def test_order_stage_refuses_active_interface(self):
+        self.order_fixture()
+        with patch.object(m,'check',return_value={'disabled':'false'}):
+            call=Mock()
+            with self.assertRaisesRegex(ValueError,'GUARD_STAGE_INTERFACE_ACTIVE'):m.stage_order(None,call,self.items,{})
+            call.assert_not_called()
+    def test_order_stage_refuses_address_already_attempted(self):
+        self.order_fixture();self.by['warp-address']['attempted']=True
+        with patch.object(m,'check',return_value={'disabled':'true'}):
+            call=Mock()
+            with self.assertRaisesRegex(ValueError,'GUARD_STAGE_ADDRESS_PRESENT'):m.stage_order(None,call,self.items,{})
+            call.assert_not_called()
+    def test_order_diagnostics_no_customer_details(self):
+        self.order_fixture()
+        owned=[self.by['drop-test-input']]
+        with patch.object(m,'emit') as emit:
+            m.order_diag(m.FILTER,'input',[{'.id':'*FF','action':'private string','comment':'secret','in-interface':'customer name','protocol':'private'}],owned,'INITIAL')
+            output=str(emit.call_args)
+            for text in ('*FF','private','secret','customer name'):self.assertNotIn(text,output)
+            self.assertIn('OTHER',output)
 if __name__=='__main__':unittest.main()
