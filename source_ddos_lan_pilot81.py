@@ -299,9 +299,11 @@ def job(version,peer,binding,base,reader,call):
             step='ADD_'+a['label'];f=s.add_fields(a,private,reader)
             a['attempted']=True;journal.save(j);call(p.cmd(a['path'],'add',f))
             r=checked(reader,a,None if a['path']==c.TABLE else True);a['id']=r['.id'];journal.save(j)
-        step='LEASE_EXPIRY_PRETEST'
+        step='LEASE_PRETEST_GRANT'
         # Prove RouterOS dynamic expiry with all traffic rules disabled.
-        grant(j,journal,reader,call,8);need(expire(j,journal,18),'LEASE_PRETEST_NOT_EXPIRED')
+        grant(j,journal,reader,call,8)
+        step='LEASE_PRETEST_EXPIRY'
+        need(expire(j,journal,reader,18),'LEASE_PRETEST_NOT_EXPIRED')
         emit('LEASE_PRETEST',{'dynamic':True,'expired':True,'customer_admission':False})
         step='ARM_FENCES'
         for label in ('guard','input-guard','output-fence','mark-egress-guard','drop-warp-new','drop-warp-other-lan','drop-warp-other-net','drop-warp-unleased','return-counter','nat','mark'):
@@ -331,11 +333,17 @@ def job(version,peer,binding,base,reader,call):
         delta={k:after[k]-before[k] if before[k] is not None and after[k] is not None and after[k]>=before[k] else None for k in before}
         emit('LIVE_COUNTERS',{'delta':delta,'actual_lan_packets_observed':bool((delta.get('mark') or 0)>0),'return_packets_observed':bool((delta.get('return-counter') or 0)>0),'customer_tls_egress_proven':False})
         step='AUTO_EXPIRY'
-        need(expire(j,journal,TTL+15),'LIVE_LEASE_NOT_EXPIRED');emit('LEASE_EXPIRED',{'router_local_expiry':True,'ordinary_routing_restored_for_new_connections':True})
+        need(expire(j,journal,reader,TTL+15),'LIVE_LEASE_NOT_EXPIRED');emit('LEASE_EXPIRED',{'router_local_expiry':True,'ordinary_routing_restored_for_new_connections':True})
         good=True
     except (TimeoutError,ConnectionError,OSError):
         interrupted=True;raise
-    except Exception as e:emit('REVIEW',{'stage':step,'reason':code(e)})
+    except Exception as e:
+        info={'stage':step,'reason':code(e)}
+        if isinstance(e,(TypeError,AttributeError,NameError,KeyError,ImportError,IndexError)):
+            tb=e.__traceback__
+            while tb and tb.tb_next:tb=tb.tb_next
+            if tb:info['location']={'file':Path(tb.tb_frame.f_code.co_filename).name,'function':tb.tb_frame.f_code.co_name,'line':tb.tb_lineno}
+        emit('REVIEW',info)
     finally:
         if not interrupted:cleanup(j,journal,binding,reader,call)
     return good
