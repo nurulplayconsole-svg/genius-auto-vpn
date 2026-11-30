@@ -19,6 +19,8 @@ MODE='BOUNDED_LAN_WARP_PILOT_V2'
 MARKER='RESULT=R81_OPSS_BOUNDED_LAN_WARP_PILOT_COMPLETE'
 AL=policy.AL
 TTL=60
+RETURN_GROUP=('return-drop','return-counter','return-jump')
+SETTLE_SAMPLES=6
 
 def emit(k,d):print('R81_DDOS_LAN_PILOT_'+k+'='+json.dumps(d,sort_keys=True),flush=True)
 
@@ -204,20 +206,86 @@ def private_chain_absent(reader,tag):
     need(not any(r.get('chain')==chain or r.get('jump-target')==chain
                  for r in c.rules(reader,c.FILTER)),'PRIVATE_RETURN_CHAIN_COLLISION')
 
-def private_chain_proof(reader,j,disabled):
-    if j['route_mode']==LEGACY_MODE:return True
+def private_graph(reader,j):
     by={a['label']:a for a in j['items']}
     chain=j['tag']+'r';rs=c.rules(reader,c.FILTER)
     members=[r for r in rs if r.get('chain')==chain]
     jumps=[r for r in rs if r.get('jump-target')==chain]
-    wanted=[by['return-counter'],by['return-drop']]
-    need([r.get('.id') for r in members]==[a['id'] for a in wanted] and
-         [r.get('.id') for r in jumps]==[by['return-jump']['id']],'PRIVATE_RETURN_CHAIN_IDENTITY')
-    for a,r in zip(wanted+[by['return-jump']],members+jumps):
-        need(a['attempted'] and a['id'] and not p.switch_set(r,'dynamic') and
-             c.disabled_flag(r)[0] is disabled,'PRIVATE_RETURN_CHAIN_STATE')
+    wanted=[by['return-counter'],by['return-drop'],by['return-jump']]
+    need([r.get('.id') for r in members]==[a['id'] for a in wanted[:2]] and
+         [r.get('.id') for r in jumps]==[wanted[2]['id']],'PRIVATE_RETURN_CHAIN_IDENTITY')
+    for a,r in zip(wanted,members+jumps):
+        need(a['attempted'] and a['id'] and not p.switch_set(r,'dynamic'),'PRIVATE_RETURN_CHAIN_STATE')
+    return list(zip(wanted,members+jumps))
+
+def private_chain_proof(reader,j,disabled):
+    if j['route_mode']==LEGACY_MODE:return True
+    for a,r in private_graph(reader,j):
+        need(c.disabled_flag(r)[0] is disabled,'PRIVATE_RETURN_CHAIN_STATE')
+        if not disabled:need(invalid_form(r) in ('ABSENT','FALSE'),'PRIVATE_RETURN_ORDER_INVALID')
         checked(reader,a,disabled)
     return True
+
+def invalid_form(r):
+    # Do not use truthiness or normalize unknown values to false.
+    if 'invalid' not in r:return 'ABSENT'
+    flag=r['invalid']
+    return 'FALSE' if flag in ('false','no') else 'PRESENT_FLAG' if flag=='' else 'TRUE' if flag in ('true','yes') else 'UNKNOWN'
+
+def group_snapshot(reader,j,enabled_labels):
+    # This is a configuration/identity proof, NOT a valid-traffic proof.
+    result={}
+    for a,r in private_graph(reader,j):
+        want=a['label'] not in enabled_labels
+        detail=checked(reader,a)
+        need(c.disabled_flag(r)[0] is want and c.disabled_flag(detail)[0] is want,'PRIVATE_RETURN_CHAIN_STATE')
+        result[a['label']]={'order':invalid_form(r),'exact':invalid_form(detail)}
+    return result
+
+def arm_private_group(j,journal,reader,call):
+    # RouterOS may temporarily report a custom chain invalid while its
+    # referencing jump is disabled. That possibility is tested, not assumed.
+    # The entire transition is on a disconnected, addressless WG. No data
+    # can be admitted; never use this intermediate state on a live peer.
+    need(j['route_mode']==MODE,'PRIVATE_RETURN_CHAIN_MODE')
+    by={a['label']:a for a in j['items']}
+    armed=('input-guard','output-fence')
+    enabled=[]
+    for label in RETURN_GROUP:
+        unadmitted_warp(reader,j,True,armed=armed,pending=enabled)
+        group_snapshot(reader,j,enabled)
+        a=by[label];r=checked(reader,a,True)
+        need(a['attempted'] and a['id']==r['.id'],'TOGGLE_ID')
+        j['toggle']={'label':label,'disabled':False};journal.save(j)
+        call(p.cmd(a['path'],'set',{'.id':a['id'],'disabled':'no'}))
+        enabled.append(label)
+        unadmitted_warp(reader,j,True,armed=armed,pending=enabled)
+        snapshot=group_snapshot(reader,j,enabled)
+        j.pop('toggle');journal.save(j)
+        emit('RETURN_GROUP_STAGE',{'label':label,'flags':snapshot,
+            'customer_admission':False,'peer_disabled':True,'address_disabled':True})
+    # Two consecutive concordant valid snapshots, bounded wait. No validity
+    # exception is accepted as a live rule and unknown flags fail closed.
+    consecutive=0
+    for i in range(SETTLE_SAMPLES):
+        unadmitted_warp(reader,j,True,armed=armed,pending=enabled)
+        snapshot=group_snapshot(reader,j,enabled)
+        forms=[v for f in snapshot.values() for v in f.values()]
+        need('UNKNOWN' not in forms,'PRIVATE_RETURN_FLAG_UNKNOWN')
+        ready=all(v in ('ABSENT','FALSE') for v in forms)
+        consecutive=consecutive+1 if ready else 0
+        emit('RETURN_GROUP_SETTLE',{'attempt':i+1,'consecutive_valid':consecutive,
+            'flags':snapshot,'customer_admission':False,'peer_disabled':True})
+        if consecutive==2:
+            private_chain_proof(reader,j,False)
+            unadmitted_warp(reader,j,True,armed=armed+RETURN_GROUP)
+            emit('RETURN_GROUP_VALID',{'all_valid':True,'two_readbacks':True,'customer_admission':False})
+            return
+        if i+1<SETTLE_SAMPLES:time.sleep(1)
+    # Report the precise offending object by the full strict checker;
+    # if only the order projection is invalid, also stop.
+    for label in RETURN_GROUP:checked(reader,by[label],False)
+    raise ValueError('PRIVATE_RETURN_GROUP_INVALID')
 
 def active_order(reader,j,staged=False,early_only=False):
     by={a['label']:a for a in j['items']}
@@ -241,7 +309,7 @@ def active_order(reader,j,staged=False,early_only=False):
         need(c.order_good(live,owned),'ACTIVE_ORDER_'+chain.upper())
     return True
 
-def unadmitted_warp(reader,j,enabled):
+def unadmitted_warp(reader,j,enabled,armed=(),pending=()):
     # RouterOS can mark dependent objects invalid while an interface or
     # address is disabled. Check an empty, unconnected WG interface in a
     # separate phase. No key-authenticated peer, live IPv4 address, route,
@@ -250,8 +318,17 @@ def unadmitted_warp(reader,j,enabled):
     w=by['warp']['match']['name']
     need(not j['lease_attempted'] and not j['admitted'] and not lease_rows(reader,j),'PREMATURE_LEASE')
     need(c.foreign(reader,j['items'])==j['foreign_order'],'FOREIGN_ORDER_CHANGED')
+    # Only the exact return-group members may have intermediate invalid
+    # flags, and only here while every traffic-admission object is disabled.
+    need(set(armed)<=set(('input-guard','output-fence')+RETURN_GROUP) and
+         tuple(pending)==RETURN_GROUP[:len(pending)] and not set(armed)&set(pending) and
+         (enabled or not (armed or pending)),'WG_BOOTSTRAP_SCOPE')
     for a in j['items']:
-        checked(reader,a,None if a['path']==c.TABLE else not enabled if a['label']=='warp' else True)
+        label=a['label']
+        if label in pending:
+            need(a['path']==c.FILTER and c.disabled_flag(checked(reader,a))[0] is False,'WG_BOOTSTRAP_PENDING_STATE')
+        else:
+            checked(reader,a,None if a['path']==c.TABLE else not enabled if label=='warp' else label not in armed)
     for path,label in ((c.PEERS,'peer'),(c.ADDR,'address')):
         a=by[label]
         rs=[r for r in p.rows(reader,path,'interface,disabled') if r.get('interface')==w]
@@ -404,11 +481,13 @@ def job(version,peer,binding,base,reader,call):
         need(route_paths(reader,endpoint,target)==main,'MAIN_PATH_DRIFT')
         emit('WG_BOOTSTRAP',{'interface_running':True,'peer_disabled':True,'address_disabled':True,
             'routes_disabled':True,'mark_disabled':True,'lease_absent':True,'customer_admission':False})
-        for label in ('input-guard','output-fence','return-drop','return-counter','return-jump',
-                      'drop-warp-unleased','guard','mark-egress-guard'):
+        for label in ('input-guard','output-fence'):
             step='ARM_'+label.upper().replace('-','_')
-            if label=='return-jump':
-                checked(reader,by['return-drop'],False);checked(reader,by['return-counter'],False)
+            toggle(j,journal,reader,call,by[label],False)
+        step='ARM_PRIVATE_RETURN_GROUP'
+        arm_private_group(j,journal,reader,call)
+        for label in ('drop-warp-unleased','guard','mark-egress-guard'):
+            step='ARM_'+label.upper().replace('-','_')
             toggle(j,journal,reader,call,by[label],False)
         step='EARLY_FENCE_ORDER'
         need(not lease_rows(reader,j),'PREMATURE_LEASE');active_order(reader,j,staged=True,early_only=True)
