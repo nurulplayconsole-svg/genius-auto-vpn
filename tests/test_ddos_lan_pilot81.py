@@ -404,4 +404,79 @@ class TestLanPilot(unittest.TestCase):
         for val in ('false','no'):
             with patch.object(m.s,'row',return_value=dict(self.row(a),invalid=val)):
                 m.checked(Mock(),a,False)
+    def test_api_transport_refresh_and_close(self):
+        first,second=Mock(),Mock();connect=Mock(side_effect=[first,second]);exchange=Mock(return_value=[{'ok':True}])
+        with m.PilotAPI(connect,exchange) as api:
+            self.assertEqual(api('/menu/','field',['?key=secret']),[{'ok':True}])
+            exchange.assert_called_once_with(first,['/menu/print','=.proplist=field','?key=secret'])
+            api.refresh();first.close.assert_called_once()
+            api.write(['/menu/set','=val=secret'])
+            exchange.assert_called_with(second,['/menu/set','=val=secret'])
+        second.close.assert_called_once()
+    def test_api_write_failure_never_replayed(self):
+        sock=Mock();connect=Mock(return_value=sock);exchange=Mock(side_effect=TimeoutError('secret'))
+        with patch.object(m,'emit') as emit,m.PilotAPI(connect,exchange) as api:
+            with self.assertRaises(TimeoutError):api.write(['/menu/add','=private-key=secret'])
+            exchange.assert_called_once()
+            connect.assert_called_once()
+            sock.close.assert_called_once()
+            self.assertIsNone(api.sock)
+            emit.assert_called_once_with('API_TRANSPORT',{'command':'/menu/add','operation':'WRITE','reason':'TimeoutError'})
+    def admission_setup(self,stack,api,events,failures,initial_grant=False):
+        steps=('no_admission','active_order','checked','route_proof','current_candidate','no_existing_candidate','counters')
+        for step in steps:
+            def run(*args,step=step):
+                events.append(step)
+                remaining=failures.get(step,[])
+                if remaining:
+                    exc=remaining.pop(0)
+                    if exc is not None:raise exc
+                if step=='checked':return {'fresh':True}
+                if step=='counters':return {'mark':0,'guard':0,'nat':0,'return-counter':0}
+                return True
+            stack.enter_context(patch.object(m,step,side_effect=run))
+        stack.enter_context(patch.object(m.p,'fresh_peer',return_value=True))
+        stack.enter_context(patch.object(m,'emit'))
+        stack.enter_context(patch.object(api,'refresh',side_effect=lambda:events.append('refresh')))
+        return stack.enter_context(patch.object(api,'write'))
+    def test_admission_restarts_whole_read_gate_after_late_timeout(self):
+        api=m.PilotAPI(Mock(),Mock());events=[]
+        with ExitStack() as stack:
+            writer=self.admission_setup(stack,api,events,{'no_existing_candidate':[TimeoutError('late timeout')]})
+            before=m.admission_readback(api,Mock(),self.j,['main'])
+            self.assertEqual(before['mark'],0)
+            self.assertEqual(events,['refresh','no_admission','active_order','checked','route_proof','current_candidate','no_existing_candidate',
+                                     'refresh','no_admission','active_order','checked','route_proof','current_candidate','no_existing_candidate','counters','no_admission'])
+            writer.assert_not_called();self.assertFalse(self.j['lease_attempted'])
+    def test_admission_persistent_transport_failure_stops_without_write(self):
+        api=m.PilotAPI(Mock(),Mock());events=[]
+        with ExitStack() as stack:
+            writer=self.admission_setup(stack,api,events,{'route_proof':[TimeoutError(),ConnectionError()]})
+            with self.assertRaises(ConnectionError):m.admission_readback(api,Mock(),self.j,['main'])
+            self.assertEqual(events.count('refresh'),2);self.assertNotIn('counters',events);writer.assert_not_called()
+    def test_admission_policy_drift_is_not_retried(self):
+        api=m.PilotAPI(Mock(),Mock());events=[]
+        with ExitStack() as stack:
+            writer=self.admission_setup(stack,api,events,{'current_candidate':[ValueError('GENIUS_POLICY_DRIFT')]})
+            with self.assertRaisesRegex(ValueError,'GENIUS_POLICY_DRIFT'):m.admission_readback(api,Mock(),self.j,['main'])
+            self.assertEqual(events.count('refresh'),1);writer.assert_not_called()
+    def test_admission_retry_rechecks_drift_before_grant(self):
+        api=m.PilotAPI(Mock(),Mock());events=[]
+        with ExitStack() as stack:
+            writer=self.admission_setup(stack,api,events,{'active_order':[None,ValueError('FOREIGN_ORDER_CHANGED')],'counters':[TimeoutError()]})
+            with self.assertRaisesRegex(ValueError,'FOREIGN_ORDER_CHANGED'):m.admission_readback(api,Mock(),self.j,['main'])
+            self.assertEqual(events.count('refresh'),2);self.assertEqual(events.count('current_candidate'),1);writer.assert_not_called()
+    def test_admission_session_connect_failure_can_retry_once(self):
+        api=m.PilotAPI(Mock(),Mock());events=[]
+        with ExitStack() as stack:
+            writer=self.admission_setup(stack,api,events,{})
+            api.refresh.side_effect=[ConnectionError(),None]
+            self.assertEqual(m.admission_readback(api,Mock(),self.j,['main'])['mark'],0)
+            self.assertEqual(api.refresh.call_count,2);writer.assert_not_called()
+    def test_admission_lease_drift_at_last_read_blocks(self):
+        api=m.PilotAPI(Mock(),Mock());events=[]
+        with ExitStack() as stack:
+            writer=self.admission_setup(stack,api,events,{'no_admission':[None,ValueError('PREMATURE_LEASE')]})
+            with self.assertRaisesRegex(ValueError,'PREMATURE_LEASE'):m.admission_readback(api,Mock(),self.j,['main'])
+            self.assertEqual(events.count('refresh'),1);writer.assert_not_called()
 if __name__=='__main__':unittest.main()
