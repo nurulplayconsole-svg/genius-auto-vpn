@@ -27,11 +27,14 @@ class TestLanPilot(unittest.TestCase):
         self.assertEqual(f['routing-mark'],TAG+'t');self.assertEqual(f['action'],'drop');self.assertEqual(f['out-interface'],'!'+TAG+'w')
         self.assertNotIn('dst-address-list',f)
     def test_return_counter_never_accepts(self):
-        f=self.by['return-counter']['match'];self.assertEqual(f['action'],'passthrough');self.assertEqual(f['src-port'],'443')
+        f=self.by['return-counter']['match'];self.assertEqual(f['action'],'return');self.assertEqual(f['src-port'],'443')
         self.assertEqual(f['connection-state'],'established')
     def test_ingress_guards(self):
-        self.assertEqual(self.by['drop-warp-new']['match']['connection-state'],'invalid,new,untracked,related')
-        self.assertEqual(self.by['drop-warp-other-lan']['match']['out-interface'],'!LAN-ZONE')
+        self.assertNotIn('drop-warp-new',self.by)
+        jump=self.by['return-jump']['match'];drop=self.by['return-drop']['match'];ret=self.by['return-counter']['match']
+        self.assertEqual((jump['chain'],jump['action'],jump['in-interface'],jump['jump-target']),('forward','jump',TAG+'w',TAG+'r'))
+        self.assertEqual(drop,{'chain':TAG+'r','action':'drop','comment':TAG+'-return-drop'})
+        self.assertEqual(ret,{'chain':TAG+'r','action':'return','comment':TAG+'-return-counter','in-interface':TAG+'w','out-interface':'LAN-ZONE','src-address':'8.8.8.8/32','dst-address':'10.100.0.0/16','protocol':'tcp','src-port':'443','connection-state':'established'})
         self.assertEqual(self.by['drop-warp-unleased']['match']['dst-address-list'],'!'+TAG+'-lease')
     def test_shape_journal(self):
         m.validate(self.j,'b')
@@ -76,7 +79,7 @@ class TestLanPilot(unittest.TestCase):
             self.assertTrue(m.identity(a,self.row(a)),a['label'])
             self.assertTrue(m.identity(a,self.row(a,'true')),a['label'])
     def test_negated_network_must_be_exact(self):
-        a=self.by['drop-warp-other-net'];r=self.row(a);r['dst-address']='10.100.0.0/16'
+        a=next(a for a in m.legacy_plan(TAG,*ARGS) if a['label']=='drop-warp-other-net');a['id']='*99';r=self.row(a);r['dst-address']='10.100.0.0/16'
         self.assertFalse(m.identity(a,r))
     def test_hidden_selector_rejected(self):
         a=self.by['mark'];r=self.row(a);r['connection-mark']='foreign'
@@ -116,6 +119,7 @@ class TestLanPilot(unittest.TestCase):
         with patch.object(m,'lease_rows',return_value=[self.lease()]),patch.object(m,'revoke',side_effect=revoke),patch.object(m,'toggle',side_effect=toggle),patch.object(m.s,'row',side_effect=lambda reader,a:self.row(a,'true') if a['label']!='drop-warp-other-net' else None),patch.object(m.s,'cleanup',side_effect=lambda *a:events.append('cleanup')):
             m.cleanup(self.j,Mock(),'b',Mock(),Mock())
         self.assertEqual(events[:2],['revoke','mark']);self.assertLess(events.index('warp'),events.index('input-guard'));self.assertEqual(events[-1],'cleanup')
+        self.assertLess(events.index('return-jump'),events.index('return-counter'));self.assertLess(events.index('return-counter'),events.index('return-drop'))
     def test_cleanup_bad_lease_stops_admission_and_refuses_foreign_remove(self):
         self.j.update(lease_attempted=True,lease_id='*99',admitted=True)
         call=Mock()
@@ -200,6 +204,7 @@ class TestLanPilot(unittest.TestCase):
             stack.enter_context(patch.object(m.p,'rows',side_effect=router_rows))
             stack.enter_context(patch.object(m.p,'exact_projection',side_effect=lambda *a:dict(state['warp'],type='wg',running='true')))
             stack.enter_context(patch.object(m.c,'foreign',return_value={k:[] for k in m.c.MENUS}))
+            stack.enter_context(patch.object(m.c,'rules',side_effect=lambda reader,menu:[dict(r) for r in reversed(list(state.values())) if 'chain' in r]))
             stack.enter_context(patch.object(m.s,'row',side_effect=row))
             stack.enter_context(patch.object(m.s,'add_fields',side_effect=lambda a,private,reader:a['match']))
             stack.enter_context(patch.object(m,'active_order',return_value=True))
@@ -242,6 +247,9 @@ class TestLanPilot(unittest.TestCase):
             [('toggle','warp','no'),('toggle','input-guard','no')])
         order=[e[1] for e in events if e[0]=='toggle']
         self.assertLess(order.index('output-fence'),order.index('address'))
+        self.assertLess(order.index('return-drop'),order.index('return-counter'))
+        self.assertLess(order.index('return-counter'),order.index('return-jump'))
+        self.assertLess(order.index('return-jump'),order.index('address'))
         self.assertLess(order.index('address'),order.index('nat'))
         self.assertLess(order.index('mark'),order.index('peer'))
         self.assertLess(order.index('route'),order.index('peer'))
@@ -261,6 +269,45 @@ class TestLanPilot(unittest.TestCase):
         self.assertFalse(result)
         self.assertFalse(any(e[0]=='toggle' for e in events))
         self.assertEqual(dict(messages)['REVIEW'],{'stage':'WG_BOOTSTRAP_DISABLED_DEPENDENCIES','reason':'WG_BOOTSTRAP_PEER'})
+    def test_private_chain_exact_graph(self):
+        labels=('return-jump','return-counter','return-drop')
+        for disabled in (True,False):
+            rs=[self.row(self.by[k],'true' if disabled else 'false') for k in labels]
+            # The order projection intentionally lacks connection-state.
+            reduced=[{k:v for k,v in r.items() if k!='connection-state'} for r in rs]
+            with patch.object(m.c,'rules',return_value=reduced),patch.object(m.s,'row',side_effect=lambda reader,a:next(r for r in rs if r['.id']==a['id'])):
+                self.assertTrue(m.private_chain_proof(Mock(),self.j,disabled))
+    def test_private_chain_rejects_extra_or_reordered_rows(self):
+        rs=[self.row(self.by[k]) for k in ('return-jump','return-counter','return-drop')]
+        for changed in (rs+[dict(rs[1],**{'.id':'*FF','action':'accept','disabled':'true'})],
+                        rs+[dict(rs[0],**{'.id':'*FF','chain':'input','dynamic':'true'})],
+                        [rs[0],rs[2],rs[1]],rs[:-1]):
+            with patch.object(m.c,'rules',return_value=changed),self.assertRaisesRegex(ValueError,'PRIVATE_RETURN_CHAIN_IDENTITY'):
+                m.private_chain_proof(Mock(),self.j,False)
+    def test_private_chain_collision(self):
+        for r in ({'chain':TAG+'r'},{'chain':'forward','jump-target':TAG+'r','disabled':'true'}):
+            with patch.object(m.c,'rules',return_value=[r]),self.assertRaisesRegex(ValueError,'COLLISION'):
+                m.private_chain_absent(Mock(),TAG)
+    def test_private_chain_wrong_state(self):
+        rs=[self.row(self.by[k]) for k in ('return-jump','return-counter','return-drop')]
+        rs[1]['disabled']='true'
+        with patch.object(m.c,'rules',return_value=rs),patch.object(m.s,'row',side_effect=lambda reader,a:next(r for r in rs if r['.id']==a['id'])),self.assertRaisesRegex(ValueError,'PRIVATE_RETURN_CHAIN_STATE'):
+            m.private_chain_proof(Mock(),self.j,False)
+    def test_invalid_private_return_blocks_jump_peer_and_admission(self):
+        for label in ('return-drop','return-counter'):
+            result,events,messages,saved=self.exercise_job(invalid_guard=label)
+            self.assertFalse(result)
+            self.assertFalse(any(e[0]=='toggle' and e[1] in ('return-jump','address','peer','mark','route') for e in events))
+            self.assertEqual([e for e in events if e[0]=='grant'],[('grant',8)])
+            self.assertEqual(dict(messages)['INVALID_OBJECT']['label'],label)
+    def test_legacy_journal_still_validates_and_cleans(self):
+        j=dict(self.j,route_mode=m.LEGACY_MODE,items=m.legacy_plan(TAG,*ARGS))
+        for i,a in enumerate(j['items']):a['id']='*'+format(i+1,'X');a['attempted']=True
+        self.assertEqual(m.validate(j,'b'),j['items'])
+        with patch.object(m,'lease_rows',return_value=[]),patch.object(m,'toggle'),patch.object(m.s,'row',return_value=None),patch.object(m.s,'cleanup') as cleanup:
+            m.cleanup(j,Mock(),'b',Mock(),Mock())
+        self.assertIs(cleanup.call_args.args[-2],m.legacy_plan)
+        self.assertEqual(cleanup.call_args.args[-1],m.LEGACY_MODE)
     def test_invalid_flag_unrecognized_not_valid(self):
         a=self.by['guard']
         for val in ('','true','yes','unknown'):
