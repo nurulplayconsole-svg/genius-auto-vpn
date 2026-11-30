@@ -41,13 +41,13 @@ class TestCanary(unittest.TestCase):
         self.assertEqual(self.by['return']['match']['in-interface'],TAG+'w')
         self.assertEqual(self.by['peer']['match']['allowed-address'],ARGS[9]+'/32')
     def test_journal(self):
-        j=dict(schema=3,route_mode='FORWARDED_IPIP_V1',peer=m.PEER,binding='bound',tag=TAG,args=ARGS,items=copy.deepcopy(self.items),foreign_order={menu:[] for menu in m.MENUS})
+        j=dict(schema=4,route_mode='FORWARDED_IPIP_RAW_V2',peer=m.PEER,binding='bound',tag=TAG,args=ARGS,items=copy.deepcopy(self.items),foreign_order={menu:[] for menu in m.MENUS})
         self.assertEqual(m.validate(j,'bound'),self.items)
         j['items'][5]['match']['in-interface']='WAN'
         with self.assertRaises(ValueError):m.validate(j,'bound')
     def test_journal_target(self):
         args=ARGS.copy();args[-1]='192.168.1.1'
-        j=dict(schema=3,route_mode='FORWARDED_IPIP_V1',peer=m.PEER,binding='bound',tag=TAG,args=args,items=m.plan(TAG,*args),foreign_order={menu:[] for menu in m.MENUS})
+        j=dict(schema=4,route_mode='FORWARDED_IPIP_RAW_V2',peer=m.PEER,binding='bound',tag=TAG,args=args,items=m.plan(TAG,*args),foreign_order={menu:[] for menu in m.MENUS})
         with self.assertRaises(ValueError):m.validate(j,'bound')
     def test_hidden_selector(self):
         a=self.by['send'];r=dict(a['match'],**{'.id':'*1','disabled':'false'})
@@ -73,7 +73,7 @@ class TestCanary(unittest.TestCase):
         r['disabled']='true';r['remote-address']='10.253.246.2'
         self.assertFalse(m.cleanup_match(a,r))
     def test_legacy_keepalive_journal(self):
-        j=dict(schema=3,route_mode='FORWARDED_IPIP_V1',peer=m.PEER,binding='bound',tag=TAG,args=ARGS,items=copy.deepcopy(self.items),foreign_order={menu:[] for menu in m.MENUS})
+        j=dict(schema=3,route_mode='FORWARDED_IPIP_V1',peer=m.PEER,binding='bound',tag=TAG,args=ARGS,items=m.plan(TAG,*ARGS,legacy=True),foreign_order={menu:[] for menu in m.MENUS})
         j['items'][1]['match']['keepalive']='0s,0'
         self.assertEqual(m.validate(j,'bound'),j['items'])
         j['items'][1]['match']['keepalive']='10s,10'
@@ -175,11 +175,12 @@ class TestCanary(unittest.TestCase):
         rows=self.order_fixture()
         inp=[r for r in rows[m.FILTER] if r['chain']=='input']
         foreign={'.id':'*F0','chain':'input','action':'accept','comment':'private unrelated'}
-        if kind=='dynamic':foreign['dynamic']='true'
+        if kind.startswith('dynamic'):foreign['dynamic']='true'
+        if kind=='dynamic':foreign.update(action='jump',**{'jump-target':'unknown'})
         rest=[r for r in rows[m.FILTER] if r['chain']!='input']
         rows[m.FILTER]=rest+inp[:3]+[foreign]+inp[3:]
         if kind=='reverse':rows[m.FILTER]=rest+list(reversed(inp))+[foreign]
-        baseline={menu:[r['.id'] for r in rs if r['.id']=='*F0' and kind!='dynamic'] for menu,rs in rows.items()}
+        baseline={menu:[r['.id'] for r in rs if r['.id']=='*F0' and not kind.startswith('dynamic')] for menu,rs in rows.items()}
         def check(reader,a,enabled=True):
             return dict(a['match'],**{'.id':a['id'],'disabled':'false' if a['path'] in m.MENUS else 'true'})
         def move(words):
@@ -196,6 +197,11 @@ class TestCanary(unittest.TestCase):
             if kind=='dynamic':
                 with self.assertRaisesRegex(ValueError,'GUARD_DYNAMIC_ORDER_UNPROVEN'):m.stage_order(None,call,self.items,baseline)
                 call.assert_not_called()
+            elif kind=='dynamic-accept':
+                self.assertTrue(m.stage_order(None,call,self.items,baseline))
+                call.assert_not_called()
+                self.assertIn(foreign,rows[m.FILTER])
+                self.assertEqual(m.foreign(None,self.items),baseline)
             else:
                 self.assertTrue(m.stage_order(None,call,self.items,baseline))
                 self.assertGreater(call.call_count,0)
@@ -204,6 +210,7 @@ class TestCanary(unittest.TestCase):
     def test_repair_static_interleave(self):self.run_order_fixture('static')
     def test_repair_reverse_order(self):self.run_order_fixture('reverse')
     def test_unknown_dynamic_never_moved(self):self.run_order_fixture('dynamic')
+    def test_existing_dynamic_accept_no_move_with_early_proof(self):self.run_order_fixture('dynamic-accept')
     def test_order_stage_refuses_active_interface(self):
         self.order_fixture()
         with patch.object(m,'check',return_value={'disabled':'false'}):
@@ -224,4 +231,102 @@ class TestCanary(unittest.TestCase):
             output=str(emit.call_args)
             for text in ('*FF','private','secret','customer name'):self.assertNotIn(text,output)
             self.assertIn('OTHER',output)
+    def test_raw_ingress_exact_tuple_and_legacy(self):
+        self.assertEqual(len(self.items),32)
+        self.assertEqual(len(m.plan(TAG,*ARGS,legacy=True)),25)
+        self.assertEqual(self.by['raw-ipip-tcp']['match']['src-address'],ARGS[6]+'/32')
+        self.assertEqual(self.by['raw-ipip-tcp']['match']['dst-address'],ARGS[9]+'/32')
+        self.assertEqual(self.by['raw-ipip-tcp']['match']['dst-port'],'443')
+        self.assertEqual(self.by['raw-ipip-tcp']['match']['src-port'],'1024-65535')
+        self.assertEqual(self.by['raw-warp-tcp']['match']['src-address'],ARGS[9]+'/32')
+        self.assertEqual(self.by['raw-warp-tcp']['match']['dst-address'],ARGS[2])
+        self.assertEqual(self.by['raw-warp-tcp']['match']['src-port'],'443')
+        self.assertEqual(self.by['raw-warp-tcp']['match']['dst-port'],'1024-65535')
+        for label,dev in [('ipip',TAG+'i'),('warp',TAG+'w')]:
+            a=self.by['raw-'+label+'-drop']
+            self.assertEqual(a['match']['in-interface'],dev)
+            self.assertEqual(a['match']['action'],'drop')
+            self.assertNotIn('protocol',a['match'])
+        self.assertEqual(next(m.fence_groups(self.items))[0],m.RAW)
+    def test_raw_hidden_match_refused(self):
+        a=self.by['raw-warp-drop']
+        r=dict(a['match'],**{'.id':'*1','disabled':'false'})
+        self.assertTrue(m.objmatch(a,r))
+        for key,value in [('port','53'),('packet-size','64'),('src-address-list','unexpected'),('in-bridge-port','LAN')]:
+            self.assertFalse(m.objmatch(a,dict(r,**{key:value})))
+    def test_raw_proof_requires_exact_active_owned_order(self):
+        rows=self.order_fixture()
+        raw=rows[m.RAW]
+        lookup={r['.id']:r for r in raw}
+        with patch.object(m,'rules',return_value=raw),patch.object(m,'fieldrow',side_effect=lambda r,p,a:lookup.get(a['id'])):
+            self.assertEqual(m.raw_ingress_proof(None,self.by),frozenset((TAG+'i',TAG+'w')))
+        for bad in (list(reversed(raw)),raw[:-1],raw+[{'.id':'*F0','chain':'prerouting','action':'passthrough','dynamic':'true'}], [dict(raw[0],invalid='true')]+raw[1:]):
+            with patch.object(m,'rules',return_value=bad),patch.object(m,'fieldrow',side_effect=lambda r,p,a:lookup.get(a['id'])):
+                with self.assertRaisesRegex(ValueError,'RAW_INGRESS_ORDER'):m.raw_ingress_proof(None,self.by)
+        with patch.object(m,'rules',return_value=raw),patch.object(m,'fieldrow',side_effect=lambda r,p,a:dict(lookup[a['id']],**{'src-address-list':'unexpected'})),patch.object(m,'emit'):
+            with self.assertRaisesRegex(ValueError,'OBJECT_IDENTITY'):m.raw_ingress_proof(None,self.by)
+    def test_dynamic_input_protocol_proof_only_with_raw(self):
+        remaining=[a for a in reversed(self.items) if a['path']==m.FILTER and a['match']['chain']=='input']
+        names={TAG+'w',TAG+'i',ARGS[8],'LAN'}
+        for protocol in ('udp','17','icmp','1'):
+            r={'action':'accept','protocol':protocol,'dynamic':'true'}
+            self.assertFalse(m.input_disjoint(r,remaining,names))
+            self.assertTrue(m.input_disjoint(r,remaining,names,{TAG+'w',TAG+'i'}))
+        for protocol in ('tcp','6','4','ipencap','!tcp','unknown',None):
+            r={'action':'accept','protocol':protocol,'dst-port':'64872','dynamic':'true'}
+            self.assertFalse(m.input_disjoint(r,remaining,names,{TAG+'w',TAG+'i'}))
+        self.assertFalse(m.input_disjoint({'protocol':'udp','invalid':'true'},remaining,names,{TAG+'w',TAG+'i'}))
+        self.assertFalse(m.input_disjoint({'protocol':'udp'},remaining,names,{TAG+'w'}))
+    def test_dynamic_input_effective_proof_no_rule_mutation(self):
+        rows=self.order_fixture()
+        owned=next(a for p,c,a in m.fence_groups(self.items) if p==m.FILTER and c=='input')
+        rs=[r for r in rows[m.FILTER] if r['chain']=='input']
+        row={'.id':'*F0','chain':'input','action':'accept','protocol':'udp','dynamic':'true'}
+        with patch.object(m,'rules',return_value=[row]+rs),patch.object(m,'emit') as emit:
+            live=m.effective_rows(None,m.FILTER,'input',owned,self.by,False,(False,{TAG+'w',TAG+'i',ARGS[8]}),{TAG+'w',TAG+'i'})
+            self.assertTrue(m.order_good(live,owned))
+            self.assertEqual(emit.call_args[0][0],'DYNAMIC_INPUT_RAW_PROOF')
+        self.assertEqual(row['action'],'accept')
+    def test_schema4_exact_raw_and_schema3_recovery(self):
+        j=dict(schema=4,route_mode='FORWARDED_IPIP_RAW_V2',peer=m.PEER,binding='bound',tag=TAG,args=ARGS,items=copy.deepcopy(self.items),foreign_order={menu:[] for menu in m.MENUS})
+        self.assertEqual(m.validate(j,'bound'),self.items)
+        next(a for a in j['items'] if a['label']=='raw-warp-tcp')['match']['src-port']='53'
+        with self.assertRaisesRegex(ValueError,'JOURNAL_ITEM'):m.validate(j,'bound')
+        j.update(schema=3,route_mode='FORWARDED_IPIP_V1',items=m.plan(TAG,*ARGS,legacy=True))
+        self.assertEqual(len(m.validate(j,'bound')),25)
+    def test_early_input_exact_and_filter_dynamic_accept(self):
+        rows=self.order_fixture()
+        inp=[r for r in rows[m.MANGLE] if r['chain']=='input']
+        lookup={r['.id']:r for r in inp}
+        context=(False,{TAG+'w',TAG+'i',ARGS[8]})
+        with patch.object(m,'rules',return_value=inp),patch.object(m,'fieldrow',side_effect=lambda r,p,a:lookup.get(a['id'])):
+            self.assertTrue(m.early_input_proof(None,self.by,context))
+        owned=next(a for p,c,a in m.fence_groups(self.items) if p==m.FILTER and c=='input')
+        rs=[r for r in rows[m.FILTER] if r['chain']=='input']
+        for proto in ('tcp','udp','4',None):
+            row={'.id':'*FF','chain':'input','action':'accept','protocol':proto,'dynamic':'true'}
+            with patch.object(m,'rules',return_value=[row]+rs),patch.object(m,'emit'):
+                self.assertTrue(m.order_good(m.effective_rows(None,m.FILTER,'input',owned,self.by,False,context,early_input=True),owned))
+                self.assertFalse(m.order_good(m.effective_rows(None,m.FILTER,'input',owned,self.by,False,context),owned))
+    def test_early_input_unknown_predecessor_and_hidden_selector_fail(self):
+        rows=self.order_fixture()
+        inp=[r for r in rows[m.MANGLE] if r['chain']=='input']
+        lookup={r['.id']:r for r in inp}
+        context=(False,{TAG+'w',TAG+'i',ARGS[8]})
+        blocker={'.id':'*FF','chain':'input','action':'accept','dynamic':'true'}
+        for bad in ([blocker]+inp,inp[:-1],list(reversed(inp)),[dict(inp[0],invalid='true')]+inp[1:]):
+            with patch.object(m,'rules',return_value=bad),patch.object(m,'fieldrow',side_effect=lambda r,p,a:lookup.get(a['id'])):
+                with self.assertRaisesRegex(ValueError,'EARLY_INPUT_ORDER'):m.early_input_proof(None,self.by,context)
+        with patch.object(m,'rules',return_value=inp),patch.object(m,'fieldrow',side_effect=lambda r,p,a:dict(lookup[a['id']],**{'packet-size':'64'})),patch.object(m,'emit'):
+            with self.assertRaisesRegex(ValueError,'OBJECT_IDENTITY'):m.early_input_proof(None,self.by,context)
+    def test_early_spoof_guard_does_not_filter_legitimate_management(self):
+        a=self.by['early-spoof-input']['match']
+        self.assertEqual(a['in-interface'],'!'+ARGS[8])
+        self.assertEqual(a['protocol'],'4')
+        self.assertEqual(a['src-address'],m.LOCAL+'/32')
+        self.assertEqual(a['dst-address'],m.PEER+'/32')
+        self.assertEqual(a['action'],'drop')
+        self.assertEqual(self.by['early-test-input']['match']['chain'],'input')
+        self.assertEqual(self.by['early-warp-input']['match']['chain'],'input')
+        self.assertFalse(any(x['match'].get('action')=='accept' for x in self.items if x['label'].startswith('early-')))
 if __name__=='__main__':unittest.main()
