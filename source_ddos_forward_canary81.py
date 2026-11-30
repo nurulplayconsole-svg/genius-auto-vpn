@@ -92,7 +92,7 @@ def fieldrow(reader,path,a):
         return p.nv_object(reader,a)
     k='name' if path==IPIP else 'comment'
     fields=','.join(dict.fromkeys([*f,'disabled','dynamic','invalid','running','packets',
-        *(MATCHERS if path in MENUS else ())]))
+        *(MATCHERS if path in MENUS else ()),*(RAW_EXTRA_MATCHERS if path==RAW or a['label'].startswith('early-') else ())]))
     r=exact.one(p.rows(reader,path,fields,['?'+k+'='+f[k]]),k,f[k])
     if path==IPIP and r is not None and any(k not in r for k in ('comment','disabled')):
         generic=exact.one(p.rows(reader,'/interface/','name,comment,type,disabled',['?name='+f['name']]),'name',f['name'])
@@ -112,6 +112,7 @@ MATCHERS=('protocol','src-port','dst-port','connection-state','in-interface','ou
           'hotspot','ipsec-policy','src-address-type','dst-address-type','connection-nat-state',
           'tcp-flags','fragment','layer7-protocol','content','tls-host','connection-limit',
           'limit','time','src-mac-address','new-routing-mark','to-addresses','to-ports')
+RAW_EXTRA_MATCHERS=('port','packet-size','in-bridge-port','in-bridge-port-list','tcp-mss','ttl','dscp','icmp-options','ipv4-options','nth','psd','random','dst-limit','per-connection-classifier')
 def objmatch(a,r):
     if not r or not OID.fullmatch(r.get('.id','')) or (a.get('id') and a['id']!=r['.id']) or p.switch_set(r,'dynamic'):return False
     for k,v in a['match'].items():
@@ -128,7 +129,7 @@ def objmatch(a,r):
         else:ok=p.field_matches(k,w,v,a)
         if not ok:return False
     if a['path'] in MENUS:
-        for k in MATCHERS:
+        for k in (*MATCHERS,*(RAW_EXTRA_MATCHERS if a['path']==RAW or a['label'].startswith('early-') else ())):
             if k in a['match']:continue
             w=r.get(k)
             defaults=(None,'','none','0.0.0.0/0') if k in ('src-address','dst-address') else (None,'','none')
@@ -178,7 +179,7 @@ def finish_ipip(reader,call,a,j,journal):
         'explicit_unset':default})
     return row
 
-def plan(tag,public,server,address,endpoint,port,listen,source,router,mgmt,target):
+def plan(tag,public,server,address,endpoint,port,listen,source,router,mgmt,target,legacy=False):
     w,t,i=tag+'w',tag+'t',tag+'i';dst=target+'/32';src=source+'/32';wan_src=str(ip.IPv4Interface(address).ip)
     items=[]
     def item(label,path,**f):
@@ -201,8 +202,25 @@ def plan(tag,public,server,address,endpoint,port,listen,source,router,mgmt,targe
     # The exact outer source/destination cannot be spoofed into IPIP from
     # another ingress even if a dynamic HotSpot input rule precedes us.
     item('raw-spoof',RAW,chain='prerouting',action='drop',protocol='4',**{'in-interface':'!'+mgmt,'src-address':LOCAL+'/32','dst-address':PEER+'/32'})
+    if not legacy:
+        # RAW is before conntrack and INPUT. On the two newly owned
+        # interfaces admit only the exact IPv4 TCP test tuple. Reverse
+        # insertion puts the accepts before the interface-wide drops.
+        # No RAW accept is a filter accept; INPUT and FORWARD still run.
+        item('raw-ipip-drop',RAW,chain='prerouting',action='drop',**{'in-interface':i})
+        item('raw-warp-drop',RAW,chain='prerouting',action='drop',**{'in-interface':w})
+        item('raw-ipip-tcp',RAW,chain='prerouting',action='accept',protocol='tcp',**{'in-interface':i,'src-address':src,'dst-address':dst,'src-port':'1024-65535','dst-port':'443'})
+        item('raw-warp-tcp',RAW,chain='prerouting',action='accept',protocol='tcp',**{'in-interface':w,'src-address':dst,'dst-address':address,'src-port':'443','dst-port':'1024-65535'})
     item('drop-spoof',FILTER,chain='input',action='drop',protocol='4',**{'src-address':LOCAL+'/32','dst-address':PEER+'/32'})
     item('allow-outer',FILTER,chain='input',action='accept',protocol='4',**{'in-interface':mgmt,'src-address':LOCAL+'/32','dst-address':PEER+'/32'})
+    if not legacy:
+        # Mangle INPUT follows routing/DSTNAT and precedes Filter INPUT.
+        # Drop all local delivery from the two pilot interfaces and spoofed
+        # outer IPIP. The legitimate management IPIP continues untouched.
+        # These are not Mangle accepts: no existing policy is bypassed.
+        item('early-test-input',MANGLE,chain='input',action='drop',**{'in-interface':i})
+        item('early-warp-input',MANGLE,chain='input',action='drop',**{'in-interface':w})
+        item('early-spoof-input',MANGLE,chain='input',action='drop',protocol='4',**{'in-interface':'!'+mgmt,'src-address':LOCAL+'/32','dst-address':PEER+'/32'})
     item('output-fence',FILTER,chain='output',action='drop',**{'src-address':address,'dst-address':dst,'out-interface':'!'+w})
     item('nat',NAT,chain='srcnat',action='src-nat',protocol='tcp',**{'src-address':src,'dst-address':dst,'dst-port':'443','out-interface':w,'to-addresses':wan_src})
     # No dstnat on either test interface. Preserve all ordinary customer rules.
@@ -219,7 +237,7 @@ def plan(tag,public,server,address,endpoint,port,listen,source,router,mgmt,targe
     return items
 
 def validate(j,binding):
-    need(j.get('schema')==3 and j.get('route_mode')=='FORWARDED_IPIP_V1' and j.get('peer')==PEER and j.get('binding')==binding,'JOURNAL_BINDING')
+    need((j.get('schema'),j.get('route_mode')) in ((3,'FORWARDED_IPIP_V1'),(4,'FORWARDED_IPIP_RAW_V2')) and j.get('peer')==PEER and j.get('binding')==binding,'JOURNAL_BINDING')
     tag=j.get('tag','');need(re.fullmatch('g81fc[0-9a-f]{8}',tag),'TAG')
     args=j.get('args',[]);need(len(args)==10,'JOURNAL_ARGS')
     public,server,address,endpoint,port,listen,source,router,mgmt,target=args
@@ -232,7 +250,7 @@ def validate(j,binding):
     baseline=j.get('foreign_order')
     need(isinstance(baseline,dict) and set(baseline)==set(MENUS),'JOURNAL_ORDER')
     for ids in baseline.values():need(isinstance(ids,list) and len(ids)<=8192 and all(isinstance(x,str) and OID.fullmatch(x) for x in ids) and len(ids)==len(set(ids)),'JOURNAL_ORDER_IDS')
-    wanted=plan(tag,*args);items=j.get('items',[])
+    wanted=plan(tag,*args,legacy=j['schema']==3);items=j.get('items',[])
     need(len(items)==len(wanted),'JOURNAL_SHAPE')
     for a,b in zip(items,wanted):
         # Recover old journals without broadening their exact identity.
@@ -275,27 +293,53 @@ def fence_context(reader,by):
     return hotspot_safe,names
 
 def fence_groups(items):
-    for menu in MENUS:
+    # Prove the earlier RAW table before relying on it in INPUT.
+    for menu in (RAW,MANGLE,FILTER,NAT):
         for chain in sorted({a['match']['chain'] for a in items if a['path']==menu}):
             yield menu,chain,[a for a in reversed(items) if a['path']==menu and a['match']['chain']==chain]
 
-def input_disjoint(row,remaining,names):
-    # A positive exact ingress can be disjoint from every remaining guard.
-    # A negation, absent matcher, unknown name/list, or unproven protocol
-    # cannot establish this. Do not infer from HotSpot chain names.
+def positive_protocol(value):
+    # Only explicit, positive and recognized protocol identities.
+    proto={'4':'ipencap','6':'tcp','17':'udp','1':'icmp','47':'gre','50':'ipsec-esp','51':'ipsec-ah'}
+    v=proto.get(value,value)
+    return v if v in proto.values() else None
+
+def raw_ingress_proof(reader,by):
+    # Read exact complete RAW identities and ordered active sequence. No
+    # other enabled rule, dynamic or static, is accepted in this proof.
+    labels=('raw-warp-tcp','raw-ipip-tcp','raw-warp-drop','raw-ipip-drop','raw-spoof')
+    need(all(k in by for k in labels),'RAW_SCOPE_MISSING')
+    expected=[by[k] for k in labels]
+    need(all(a['attempted'] and a['id'] and OID.fullmatch(a['id']) for a in expected),'RAW_SCOPE_UNJOURNALED')
+    for a in expected:check(reader,a)
+    live=[r for r in rules(reader,RAW) if not p.switch_set(r,'disabled')]
+    need(len(live)==len(expected) and all(r.get('chain')=='prerouting' and not p.switch_set(r,'dynamic') and not p.switch_set(r,'invalid') and r.get('.id')==a['id'] for r,a in zip(live,expected)),'RAW_INGRESS_ORDER')
+    w=by['warp']['match']['name'];i=by['ipip']['match']['name']
+    # Cross-check exact ingress, action and protocol even in the proof
+    # function. The validated journal supplies all packet selectors.
+    for label,dev in (('warp',w),('ipip',i)):
+        allow=by['raw-'+label+'-tcp']['match'];drop=by['raw-'+label+'-drop']['match']
+        need(allow['in-interface']==dev and allow['action']=='accept' and allow['protocol']=='tcp' and drop['in-interface']==dev and drop['action']=='drop' and set(drop)=={'chain','action','in-interface','comment'},'RAW_INGRESS_SCOPE')
+    return frozenset((w,i))
+
+def input_disjoint(row,remaining,names,raw_devs=frozenset()):
+    # A dynamic predecessor can be ignored only when disjoint from every
+    # still-required INPUT guard. Exact ingress works as before. The
+    # verified earlier RAW gates now also prove TCP-only admission on the
+    # two test interfaces. Do not infer ports after NAT or allow same/
+    # unknown/negated protocols just because a port matcher is present.
     if not remaining or p.switch_set(row,'invalid'):return False
     ingress=row.get('in-interface')
-    if not ingress or ingress.startswith('!') or ingress not in names:return False
-    proto={'4':'ipencap','6':'tcp','17':'udp','1':'icmp'}
+    rp=positive_protocol(row.get('protocol'))
     def disjoint(a):
         f=a['match'];other=f.get('in-interface')
-        if other and not other.startswith('!') and other in names and other!=ingress:return True
-        rproto=proto.get(row.get('protocol'),row.get('protocol'))
-        fproto=proto.get(f.get('protocol'),f.get('protocol'))
-        return rproto in ('tcp','udp','icmp','ipencap') and fproto in ('tcp','udp','icmp','ipencap') and rproto!=fproto
+        if ingress and not ingress.startswith('!') and ingress in names and other and not other.startswith('!') and other in names and other!=ingress:return True
+        fp=positive_protocol(f.get('protocol'))
+        if rp and fp and rp!=fp:return True
+        return bool(rp and rp!='tcp' and other in raw_devs and other in names)
     return all(disjoint(a) for a in remaining)
 
-def effective_rows(reader,menu,chain,owned,by,source_proven,context=None):
+def effective_rows(reader,menu,chain,owned,by,source_proven,context=None,raw_devs=frozenset(),early_input=False):
     rs=rules(reader,menu)
     hotspot_safe,names=context if context is not None else fence_context(reader,by)
     live=[];prefix=0
@@ -311,12 +355,35 @@ def effective_rows(reader,menu,chain,owned,by,source_proven,context=None):
                 # require the complete block again, not a partial proof.
                 if not safe and menu==FILTER and chain=='input':
                     rest=owned[prefix:] if prefix==len(live) else owned
-                    safe=input_disjoint(r,rest,names)
+                    if early_input and r.get('action')=='accept' and not p.switch_set(r,'invalid'):
+                        # Every forbidden test-local packet is already
+                        # dropped at the proven Mangle INPUT fence.
+                        safe=True
+                        emit('DYNAMIC_INPUT_EARLY_DROP_PROOF',{'protocol_class':positive_protocol(r.get('protocol')) or 'UNKNOWN','foreign_rule_unchanged':True,'mangle_input_drops':3})
+                    else:safe=input_disjoint(r,rest,names,raw_devs)
+                    if safe and raw_devs and not early_input and not input_disjoint(r,rest,names):
+                        emit('DYNAMIC_INPUT_RAW_PROOF',{'protocol_class':positive_protocol(r.get('protocol')),'raw_tcp_only_interfaces':len(raw_devs),'required_input_guards':len(rest),'foreign_rule_unchanged':True})
             if safe:continue
         if prefix==len(live) and prefix<len(owned) and r.get('.id')==owned[prefix]['id']:
             prefix+=1
         live.append(r)
     return live
+
+def early_input_proof(reader,by,context):
+    labels=('early-spoof-input','early-warp-input','early-test-input')
+    need(all(k in by for k in labels),'EARLY_INPUT_SCOPE_MISSING')
+    owned=[by[k] for k in labels]
+    need(all(a['attempted'] and a['id'] and OID.fullmatch(a['id']) for a in owned),'EARLY_INPUT_UNJOURNALED')
+    for a in owned:check(reader,a)
+    w=by['warp']['match']['name'];i=by['ipip']['match']['name'];mgmt=by['allow-outer']['match']['in-interface']
+    for label,dev in (('early-warp-input',w),('early-test-input',i)):
+        f=by[label]['match']
+        need(by[label]['path']==MANGLE and f['chain']=='input' and f['action']=='drop' and f['in-interface']==dev and set(f)=={'chain','action','in-interface','comment'},'EARLY_INPUT_SCOPE')
+    a=owned[0];f=a['match']
+    need(a['path']==MANGLE and f['chain']=='input' and f['action']=='drop' and f['protocol']=='4' and f['in-interface']=='!'+mgmt and f['src-address']==LOCAL+'/32' and f['dst-address']==PEER+'/32' and set(f)=={'chain','action','in-interface','protocol','src-address','dst-address','comment'},'EARLY_SPOOF_SCOPE')
+    live=effective_rows(reader,MANGLE,'input',owned,by,False,context)
+    need(order_good(live,owned) and all(not p.switch_set(r,'invalid') and not p.switch_set(r,'dynamic') for r in live[:3]),'EARLY_INPUT_ORDER')
+    return True
 
 def order_good(live,owned):
     return [r.get('.id') for r in live[:len(owned)]]==[a['id'] for a in owned]
@@ -329,7 +396,9 @@ def order_diag(menu,chain,live,owned,phase):
         if r.get('.id') in labels:summary.append({'owned':labels[r['.id']]})
         else:summary.append({'foreign_action':r.get('action') if r.get('action') in allowed else 'OTHER',
             'dynamic':p.switch_set(r,'dynamic'),'invalid':p.switch_set(r,'invalid'),
-            'has_ingress_match':bool(r.get('in-interface')),'has_protocol_match':bool(r.get('protocol'))})
+            'has_ingress_match':bool(r.get('in-interface')),'has_protocol_match':bool(r.get('protocol')),
+            'protocol_class':positive_protocol(r.get('protocol')) or 'UNKNOWN',
+            'has_dst_port':bool(r.get('dst-port'))})
     emit('ORDER_DIAGNOSTIC',{'menu':menu,'chain':chain,'phase':phase,
         'expected_owned':len(owned),'leading_owned':sum(r.get('.id') in labels for r in live[:len(owned)]),
         'effective_prefix':summary})
@@ -349,11 +418,14 @@ def stage_order(reader,call,items,baseline):
         a=by[label];need(a.get('attempted') and a.get('id') and p.on(check(reader,a,False).get('disabled')),'GUARD_STAGE_INTERFACE_ACTIVE')
     need(not any(a['attempted'] for a in items if a['path'] in (ADDR,ROUTE)),'GUARD_STAGE_ADDRESS_PRESENT')
     need(foreign(reader,items)==baseline,'FOREIGN_STATIC_ORDER_DRIFT')
-    context=fence_context(reader,by)
+    context=fence_context(reader,by);raw_devs=frozenset();early=False
     for menu,chain,owned in fence_groups(items):
         for a in owned:staged_identity(reader,a)
-        live=effective_rows(reader,menu,chain,owned,by,False,context)
-        if order_good(live,owned):continue
+        live=effective_rows(reader,menu,chain,owned,by,False,context,raw_devs,early)
+        if order_good(live,owned):
+            if menu==RAW:raw_devs=raw_ingress_proof(reader,by)
+            if menu==MANGLE and chain=='input':early=early_input_proof(reader,by,context)
+            continue
         order_diag(menu,chain,live,owned,'INITIAL')
         ids={a['id'] for a in owned}
         need(all(sum(r.get('.id')==a['id'] for r in live)==1 for a in owned),'GUARD_MISSING')
@@ -380,11 +452,13 @@ def stage_order(reader,call,items,baseline):
             staged_identity(reader,a)
             need(foreign(reader,items)==baseline,'FOREIGN_STATIC_ORDER_DRIFT')
             moved+=1
-        live=effective_rows(reader,menu,chain,owned,by,False)
+        live=effective_rows(reader,menu,chain,owned,by,False,context,raw_devs,early)
         order_diag(menu,chain,live,owned,'AFTER_OWNED_MOVE')
         emit('ORDER_REPAIR',{'menu':menu,'chain':chain,'owned_moves':moved,
             'foreign_static_order_unchanged':True,'order_proven':order_good(live,owned)})
         need(order_good(live,owned),'GUARD_ORDER_UNPROVEN')
+        if menu==RAW:raw_devs=raw_ingress_proof(reader,by)
+        if menu==MANGLE and chain=='input':early=early_input_proof(reader,by,context)
     return order(reader,items,baseline,False)
 
 def order(reader,items,baseline,source_proven):
@@ -394,9 +468,9 @@ def order(reader,items,baseline,source_proven):
         w=by['warp']['match']['name']
         ar=[r for r in p.rows(reader,ADDR,'address,interface,actual-interface,disabled') if r.get('interface')==w or r.get('actual-interface')==w]
         need(len(ar)==1 and ar[0].get('address')==by['warp-address']['match']['address'] and not p.switch_set(ar[0],'disabled'),'WARP_SOLE_SOURCE_DRIFT')
-    context=fence_context(reader,by)
+    context=fence_context(reader,by);raw_devs=raw_ingress_proof(reader,by);early=early_input_proof(reader,by,context)
     for menu,chain,owned in fence_groups(items):
-        live=effective_rows(reader,menu,chain,owned,by,source_proven,context)
+        live=effective_rows(reader,menu,chain,owned,by,source_proven,context,raw_devs,early)
         if not order_good(live,owned):
             order_diag(menu,chain,live,owned,'GUARD_REVIEW')
             raise ValueError('GUARD_ORDER')
@@ -512,7 +586,7 @@ def job(version,peer,binding,base_journal,reader,call):
     tag='g81fc'+secrets.token_hex(4);args=[public,server,address,endpoint,port,listen,source,router,mgmt,target]
     items=plan(tag,*args);by={a['label']:a for a in items};baseline=foreign(reader,items)
     need(not any(fieldrow(reader,a['path'],a) for a in items),'OBJECT_COLLISION')
-    j={'schema':3,'route_mode':'FORWARDED_IPIP_V1','peer':peer,'binding':binding,'tag':tag,'args':args,'items':items,'foreign_order':baseline}
+    j={'schema':4,'route_mode':'FORWARDED_IPIP_RAW_V2','peer':peer,'binding':binding,'tag':tag,'args':args,'items':items,'foreign_order':baseline}
     validate(j,binding);journal.save(j)
     emit('PLAN',{'router':'OPSS','resources':len(items),'ipv4_only':True,'source_isolated':True,'genius_port_overlap':False,'customer_forwarding':False})
     interrupted=False;result=False;step='ADD'
@@ -540,10 +614,13 @@ def job(version,peer,binding,base_journal,reader,call):
         ar=[r for r in p.rows(reader,ADDR,'address,interface,actual-interface') if r.get('interface')==w or r.get('actual-interface')==w]
         need(len(ar)==1 and ar[0].get('address')==address,'WARP_SOLE_SOURCE')
         order(reader,items,baseline,True)
+        emit('RAW_INGRESS_PROOF',{'exact_owned':5,'temporary_interfaces':2,'ipv4_tcp_only':True,'foreign_active_raw':0})
+        emit('EARLY_INPUT_PROOF',{'exact_owned_drops':3,'mangle_before_filter':True,'temporary_interfaces':2,'foreign_rule_unchanged':True})
         for path,fields in (('/interface/bridge/port/','interface'),('/interface/list/member/','interface,dynamic')):
             need(not any(r.get('interface') in (w,i) and not (path.endswith('/member/') and p.switch_set(r,'dynamic')) for r in p.rows(reader,path,fields)),'TEST_INTERFACE_MEMBERSHIP')
         for label in ('warp','ipip'):
             a=by[label];call(p.cmd(a['path'],'set',{'.id':a['id'],'disabled':'no'}));check(reader,a)
+            order(reader,items,baseline,True)
         step='HANDSHAKE'
         for _ in range(20):
             q=check(reader,by['peer'])
@@ -552,7 +629,7 @@ def job(version,peer,binding,base_journal,reader,call):
         else:raise ValueError('HANDSHAKE_TIMEOUT')
         def guard():
             need(not any(r.get('action')=='fasttrack-connection' and not p.switch_set(r,'disabled') for r in rules(reader,FILTER)),'FASTTRACK_DRIFT')
-            need(not any(not p.switch_set(r,'disabled') and r.get('.id')!=by['raw-spoof']['id'] for r in rules(reader,RAW)),'RAW_DRIFT')
+            raw_ingress_proof(reader,by)
             order(reader,items,baseline,True)
             for a in items:check(reader,a)
             route=check(reader,by['route'])
