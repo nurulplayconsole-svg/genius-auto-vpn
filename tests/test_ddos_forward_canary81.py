@@ -1,5 +1,5 @@
 import base64,copy,ipaddress,struct,unittest
-from unittest.mock import Mock
+from unittest.mock import Mock,patch
 import source_ddos_forward_canary81 as m
 
 KEY=base64.b64encode(b'x'*32).decode()
@@ -83,6 +83,53 @@ class TestCanary(unittest.TestCase):
         self.assertTrue(m.objmatch(a,r))
         del r['fib']
         self.assertFalse(m.objmatch(a,r))
+    def test_ipip_add_omits_keepalive(self):
+        a=self.by['ipip'];f=m.ipip_add_fields(a)
+        self.assertNotIn('keepalive',f)
+        self.assertEqual(f['disabled'],'yes')
+        self.assertEqual(f['local-address'],m.PEER)
+        self.assertEqual(f['remote-address'],m.LOCAL)
+        self.assertEqual(a['match']['keepalive'],'')
+    def test_ipip_unset_exact_disabled_object(self):
+        a=self.by['ipip'];a['attempted']=True
+        row=dict(a['match'],**{'.id':'*1','disabled':'true','keepalive':'10s,10'})
+        after=dict(row,keepalive='')
+        journal=Mock();call=Mock()
+        j={'items':self.items}
+        def write(words):
+            self.assertEqual(a['id'],'*1')
+            journal.save.assert_called_once_with(j)
+            self.assertEqual(words,[m.IPIP+'unset','=.id=*1','=value-name=keepalive'])
+        call.side_effect=write
+        with patch.object(m,'fieldrow',side_effect=[row,after]):
+            self.assertEqual(m.finish_ipip(None,call,a,j,journal),after)
+        call.assert_called_once()
+    def test_ipip_already_unset_no_mutation(self):
+        a=self.by['ipip'];a['attempted']=True
+        row=dict(a['match'],**{'.id':'*1','disabled':'true'})
+        call=Mock();journal=Mock()
+        with patch.object(m,'fieldrow',return_value=row):
+            self.assertEqual(m.finish_ipip(None,call,a,{},journal),row)
+        call.assert_not_called()
+    def test_ipip_unset_stops_for_foreign_or_active(self):
+        a=self.by['ipip'];a['attempted']=True;a['id']='*1'
+        r=dict(a['match'],**{'.id':'*1','disabled':'true','keepalive':'10s,10'})
+        for changes in ({'disabled':'false'},{'.id':'*2'},{'comment':'other'},{'keepalive':'20s,10'}):
+            call=Mock();journal=Mock()
+            with patch.object(m,'fieldrow',return_value=dict(r,**changes)):
+                with self.assertRaisesRegex(ValueError,'IPIP_DISABLED_ADD_IDENTITY'):
+                    m.finish_ipip(None,call,a,{},journal)
+            call.assert_not_called()
+            journal.save.assert_not_called()
+    def test_ipip_unset_must_be_read_back(self):
+        a=self.by['ipip'];a['attempted']=True
+        r=dict(a['match'],**{'.id':'*1','disabled':'true','keepalive':'10s,10'})
+        call=Mock()
+        with patch.object(m,'fieldrow',return_value=r):
+            with self.assertRaisesRegex(ValueError,'OBJECT_IDENTITY'):
+                m.finish_ipip(None,call,a,{},Mock())
+        call.assert_called_once()
+        self.assertTrue(m.cleanup_match(a,r))
     def test_ipip_trap_no_raw_text(self):
         t=m.classify_ipip_trap(['!trap','=category=1','=message=invalid keepalive: hidden data'])
         self.assertEqual(t,{'reason':'IPIP_KEEPALIVE_REJECTED','category':'1'})
