@@ -67,13 +67,22 @@ def checked(reader,a,disabled=None):
     need(identity(a,r),'OBJECT_IDENTITY_'+a['label'].upper().replace('-','_'))
     if disabled is not None:
         need(c.disabled_flag(r)[0] is disabled,'OBJECT_STATE')
-        if not disabled:need(not p.switch_set(r,'invalid'),'OBJECT_INVALID')
+        if not disabled:
+            # Never mistake a present-empty flag for false, nor silently
+            # treat a new/unrecognized flag representation as valid.
+            flag=r.get('invalid')
+            if 'invalid' in r and flag not in ('false','no'):
+                emit('INVALID_OBJECT',{'label':a['label'],'menu':a['path'],'chain':a['match'].get('chain'),
+                    'invalid_form':'PRESENT_FLAG' if flag=='' else 'TRUE' if flag in ('true','yes') else 'UNKNOWN',
+                    'disabled':False,'identity_proven':True})
+                raise ValueError('OBJECT_INVALID')
     return r
 
 def toggle(j,journal,reader,call,a,disabled):
     r=checked(reader,a)
     need(a['attempted'] and a['id']==r['.id'] and a['path']!=c.TABLE,'TOGGLE_ID')
-    if c.disabled_flag(r)[0] is disabled:return
+    if c.disabled_flag(r)[0] is disabled:
+        checked(reader,a,disabled);return
     j['toggle']={'label':a['label'],'disabled':disabled};journal.save(j)
     call(p.cmd(a['path'],'set',{'.id':r['.id'],'disabled':'yes' if disabled else 'no'}))
     checked(reader,a,disabled);j.pop('toggle');journal.save(j)
@@ -168,11 +177,12 @@ def dynamic_safe(rs,r,chain,by,source_proven):
         return bool(source_proven and action=='masquerade' and not any(r.get(k) not in (None,'') for k in ('to-addresses','to-ports')))
     return False
 
-def active_order(reader,j,staged=False):
+def active_order(reader,j,staged=False,early_only=False):
     by={a['label']:a for a in j['items']}
     need(c.foreign(reader,j['items'])==j['foreign_order'],'FOREIGN_ORDER_CHANGED')
     source=not staged and sole_source(reader,by)
     for menu,chain,owned in c.fence_groups(j['items']):
+        if early_only and (menu==c.NAT or (menu==c.MANGLE and chain=='prerouting')):continue
         for a in owned:checked(reader,a,False)
         rs=c.rules(reader,menu);live=[]
         for r in rs:
@@ -186,6 +196,38 @@ def active_order(reader,j,staged=False):
         # All owned chain entries must be first in their actual effective
         # order. Unknown dynamic rule before any fence fails closed.
         need(c.order_good(live,owned),'ACTIVE_ORDER_'+chain.upper())
+    return True
+
+def unadmitted_warp(reader,j,enabled):
+    # RouterOS can mark dependent objects invalid while an interface or
+    # address is disabled. Check an empty, unconnected WG interface in a
+    # separate phase. No key-authenticated peer, live IPv4 address, route,
+    # mark, or lease can exist during this transition.
+    by={a['label']:a for a in j['items']}
+    w=by['warp']['match']['name']
+    need(not j['lease_attempted'] and not j['admitted'] and not lease_rows(reader,j),'PREMATURE_LEASE')
+    need(c.foreign(reader,j['items'])==j['foreign_order'],'FOREIGN_ORDER_CHANGED')
+    for a in j['items']:
+        checked(reader,a,None if a['path']==c.TABLE else not enabled if a['label']=='warp' else True)
+    for path,label in ((c.PEERS,'peer'),(c.ADDR,'address')):
+        a=by[label]
+        rs=[r for r in p.rows(reader,path,'interface,disabled') if r.get('interface')==w]
+        need(len(rs)==1 and rs[0].get('.id')==a['id'] and c.disabled_flag(rs[0])[0],'WG_BOOTSTRAP_'+label.upper())
+    rs=p.rows(reader,c.ROUTE,'gateway,immediate-gw,routing-table,disabled,active')
+    def uses_wg(r):
+        return any(w in r.get(k,'') for k in ('gateway','immediate-gw'))
+    refs=[r for r in rs if uses_wg(r) or r.get('routing-table')==by['table']['match']['name']]
+    need({r.get('.id') for r in refs}=={by['route']['id'],by['blackhole']['id']} and
+        len(refs)==2 and all(c.disabled_flag(r)[0] and not p.switch_set(r,'active') for r in refs),'WG_BOOTSTRAP_ROUTE')
+    for path in ('/interface/bridge/port/','/ip/hotspot/','/routing/rule/'):
+        need(not any(r.get('interface')==w for r in p.rows(reader,path,'interface')),'WG_BOOTSTRAP_MEMBERSHIP')
+    for r in p.rows(reader,'/interface/list/member/','interface,list,dynamic'):
+        if r.get('interface')==w:
+            need(p.switch_set(r,'dynamic') and r.get('list') in ('all','static','dynamic'),'WG_BOOTSTRAP_LIST')
+    if enabled:
+        r=p.exact_projection(reader,'/interface/','name,type,disabled,running','name',w)
+        need(r and r.get('.id')==by['warp']['id'] and r.get('type')=='wg' and
+             not c.disabled_flag(r)[0] and p.switch_set(r,'running'),'WG_BOOTSTRAP_RUNNING')
     return True
 
 def route_paths(reader,endpoint,target):
@@ -305,12 +347,37 @@ def job(version,peer,binding,base,reader,call):
         step='LEASE_PRETEST_EXPIRY'
         need(expire(j,journal,reader,18),'LEASE_PRETEST_NOT_EXPIRED')
         emit('LEASE_PRETEST',{'dynamic':True,'expired':True,'customer_admission':False})
-        step='ARM_FENCES'
-        for label in ('guard','input-guard','output-fence','mark-egress-guard','drop-warp-new','drop-warp-other-lan','drop-warp-other-net','drop-warp-unleased','return-counter','nat','mark'):
+        step='WG_BOOTSTRAP_DISABLED_DEPENDENCIES'
+        unadmitted_warp(reader,j,False)
+        step='WG_BOOTSTRAP_ENABLE'
+        toggle(j,journal,reader,call,by['warp'],False)
+        step='WG_BOOTSTRAP_READBACK'
+        unadmitted_warp(reader,j,True)
+        need(route_paths(reader,endpoint,target)==main,'MAIN_PATH_DRIFT')
+        emit('WG_BOOTSTRAP',{'interface_running':True,'peer_disabled':True,'address_disabled':True,
+            'routes_disabled':True,'mark_disabled':True,'lease_absent':True,'customer_admission':False})
+        for label in ('input-guard','output-fence','drop-warp-new','drop-warp-other-lan',
+                      'drop-warp-other-net','drop-warp-unleased','return-counter','guard','mark-egress-guard'):
+            step='ARM_'+label.upper().replace('-','_')
             toggle(j,journal,reader,call,by[label],False)
-        need(not lease_rows(reader,j),'PREMATURE_LEASE');active_order(reader,j,staged=True)
-        emit('FENCE_STAGE',{'active_order_proven':True,'customer_admission':False,'nat_sole_source_pending':True})
-        for label in ('blackhole','address','warp','peer','route'):
+        step='EARLY_FENCE_ORDER'
+        need(not lease_rows(reader,j),'PREMATURE_LEASE');active_order(reader,j,staged=True,early_only=True)
+        # The independent input/output and forward fences must be valid
+        # before assigning the profile address. NAT is checked only after
+        # its sole actual source exists; peer and selection remain off.
+        step='ENABLE_ADDRESS'
+        toggle(j,journal,reader,call,by['address'],False)
+        sole_source(reader,by)
+        for label in ('blackhole','nat','mark'):
+            step='ARM_'+label.upper().replace('-','_')
+            toggle(j,journal,reader,call,by[label],False)
+        step='ARMED_FENCE_ORDER'
+        need(not lease_rows(reader,j),'PREMATURE_LEASE');active_order(reader,j)
+        emit('FENCE_STAGE',{'active_order_proven':True,'customer_admission':False,'nat_sole_source_proven':True})
+        # No peer or route admission until all fences, including NAT, are
+        # independently proven active. Lease remains empty.
+        for label in ('route','peer'):
+            step='ENABLE_'+label.upper()
             toggle(j,journal,reader,call,by[label],False)
         step='ACTIVE_GUARD_AND_ROUTE'
         need(not lease_rows(reader,j),'PREMATURE_LEASE');active_order(reader,j)
