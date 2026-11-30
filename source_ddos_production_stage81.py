@@ -51,9 +51,9 @@ def plan(tag,public,server,address,endpoint,port,listen,dev,src,target):
     add('nat',c.NAT,chain='srcnat',action='src-nat',**{'src-address':str(n),'dst-address':dst,'protocol':'tcp','dst-port':'443','out-interface':w,'to-addresses':str(a.ip)})
     return items
 
-def validate(j,binding):
-    need(j.get('schema')==1 and j.get('route_mode')=='DISABLED_PRODUCTION_SHAPE' and j.get('peer')==c.PEER and j.get('binding')==binding,'JOURNAL_BINDING')
-    wanted=plan(j['tag'],*j['args']);items=j['items']
+def validate(j,binding,planner=plan,mode='DISABLED_PRODUCTION_SHAPE'):
+    need(j.get('schema')==1 and j.get('route_mode')==mode and j.get('peer')==c.PEER and j.get('binding')==binding,'JOURNAL_BINDING')
+    wanted=planner(j['tag'],*j['args']);items=j['items']
     need(len(wanted)==len(items),'JOURNAL_SHAPE')
     for a,b in zip(items,wanted):
         need(all(a.get(k)==b[k] for k in ('label','path','match')) and type(a.get('attempted')) is bool and (a.get('id') is None or OID.fullmatch(a['id'])),'JOURNAL_OBJECT')
@@ -83,8 +83,8 @@ def require(a,r):
         emit('OBJECT_REVIEW',{'label':a['label'],'present':bool(r),'missing_fields':[k for k in a['match'] if not r or k not in r]})
         raise ValueError('DISABLED_IDENTITY')
 
-def cleanup(j,journal,binding,reader,call):
-    items=validate(j,binding)
+def cleanup(j,journal,binding,reader,call,planner=plan,mode='DISABLED_PRODUCTION_SHAPE'):
+    items=validate(j,binding,planner,mode)
     for a in items:
         if a['attempted']:
             r=row(reader,a)
