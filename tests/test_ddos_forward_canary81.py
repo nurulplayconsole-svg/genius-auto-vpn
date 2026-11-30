@@ -349,7 +349,7 @@ class TestCanary(unittest.TestCase):
             self.assertEqual(call.call_args[0][0],[a['path']+'set','=.id=*A','=disabled=no'])
     def test_outage_toggle_wrong_state_no_mutation(self):
         a=self.by['route'];a.update(id='*A',attempted=True)
-        for row in (dict(a['match'],**{'.id':'*B','disabled':'false'}),dict(a['match'],**{'.id':'*A','disabled':'true'}),dict(a['match'],**{'.id':'*A'})):
+        for row in (dict(a['match'],**{'.id':'*B','disabled':'false'}),dict(a['match'],**{'.id':'*A','disabled':'true'}),dict(a['match'],**{'.id':'*A','disabled':'UNKNOWN'})):
             call=Mock();journal=Mock()
             with patch.object(m,'fieldrow',return_value=row),patch.object(m,'emit'):
                 with self.assertRaises(ValueError):m.owned_toggle(None,call,{'items':self.items},journal,a,True)
@@ -395,4 +395,38 @@ class TestCanary(unittest.TestCase):
         for mode,delta in (('ROUTE_DOWN',[0,0,4,0,0,4]),('PEER_DOWN',[0,0,4,4,0,0])):
             for overrides in ({'tls':True},{'received':1},{'returncode':60},{'returncode':0},{'sent':0},{'mode':'UP'}):
                 with self.assertRaises(ValueError):self.phase(mode,delta,**overrides)
+    def test_outage_disabled_flag_encoding(self):
+        for row,expected in (({},(False,'ABSENT')),({'disabled':'false'},(False,'FALSE')),({'disabled':'no'},(False,'FALSE')),({'disabled':'true'},(True,'TRUE')),({'disabled':'yes'},(True,'TRUE')),({'disabled':''},(True,'PRESENT_FLAG'))):
+            self.assertEqual(m.disabled_flag(row),expected)
+        for v in ('maybe','0','1',None):
+            with self.assertRaisesRegex(ValueError,'OUTAGE_DISABLED_FLAG_UNKNOWN'):m.disabled_flag({'disabled':v})
+    def test_outage_missing_unset_only_and_positive_disabled_proof(self):
+        for label in ('route','peer'):
+            a=self.by[label];a.update(id='*A',attempted=True)
+            j={'items':self.items}
+            before=dict(a['match'],**{'.id':'*A'})
+            after=dict(before,disabled='')
+            with patch.object(m,'fieldrow',side_effect=[before,after]),patch.object(m,'emit'):
+                m.owned_toggle(None,Mock(),j,Mock(),a,True)
+            with patch.object(m,'fieldrow',side_effect=[after,before]),patch.object(m,'emit'):
+                m.owned_toggle(None,Mock(),j,Mock(),a,False)
+            # A missing flag after disable is never sufficient.
+            with patch.object(m,'fieldrow',side_effect=[before,before]),patch.object(m,'emit'):
+                with self.assertRaisesRegex(ValueError,'OUTAGE_DISABLED_UNPROVEN'):m.owned_toggle(None,Mock(),j,Mock(),a,True)
+            self.assertEqual(j['outage_intent'],{'label':label,'disabled':True})
+    def test_outage_counter_zero_only_allowed_initial(self):
+        self.assertEqual(m.packet_counter({},True),0)
+        self.assertEqual(m.packet_counter({'packets':'0'}),0)
+        self.assertEqual(m.packet_counter({'packets':'12'}),12)
+        for row in ({},{'packets':''},{'packets':'-1'},{'packets':'unknown'}):
+            with self.assertRaises(ValueError):m.packet_counter(row)
+    def test_outage_counter_exact_stats_fallback(self):
+        a=self.by['raw-ipip-tcp'];a.update(id='*A',attempted=True)
+        row=dict(a['match'],**{'.id':'*A'})
+        stats={'comment':a['match']['comment'],'.id':'*A','packets':'12'}
+        with patch.object(m,'check',return_value=row),patch.object(m.p,'rows',return_value=[stats]) as read:
+            self.assertEqual(m.owned_packet_counter(None,a),12)
+            read.assert_called_once_with(None,a['path'],'comment,packets',['=stats=','?comment='+a['match']['comment']])
+        with patch.object(m,'check',return_value=row),patch.object(m.p,'rows',return_value=[dict(stats,**{'.id':'*B'})]):
+            with self.assertRaisesRegex(ValueError,'OUTAGE_STATS_IDENTITY'):m.owned_packet_counter(None,a)
 if __name__=='__main__':unittest.main()
