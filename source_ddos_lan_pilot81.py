@@ -481,6 +481,76 @@ def cleanup(j,journal,binding,reader,call):
     s.cleanup(j,journal,binding,reader,call,planner,mode)
     emit('CLEANUP',{'remaining':0,'lease_remaining':0,'foreign_static_order_unchanged':True})
 
+class PilotAPI:
+    # This adapter is used only by the temporary LAN pilot, within the
+    # existing identity-checked per-router lock. Writes are never retried.
+    def __init__(self,connect,exchange):
+        self.connect=connect;self.exchange=exchange;self.sock=None
+    def __enter__(self):
+        self.refresh();return self
+    def __exit__(self,*args):
+        self.close()
+    def close(self):
+        if self.sock is not None:
+            self.sock.close();self.sock=None
+    def refresh(self):
+        self.close()
+        self.sock=self.connect()
+    def invoke(self,words,operation):
+        try:return self.exchange(self.sock,words)
+        except (TimeoutError,ConnectionError,OSError) as e:
+            # Only the API menu/verb and exception class, never arguments,
+            # credentials, query contents, socket addresses or raw message.
+            emit('API_TRANSPORT',{'command':words[0],'operation':operation,'reason':type(e).__name__})
+            self.close()
+            raise
+    def __call__(self,path,fields,q=()):
+        return self.invoke([path+'print','=.proplist='+fields,*q],'READ')
+    def write(self,words):
+        return self.invoke(words,'WRITE')
+
+def admission_readback(reader,base,j,main):
+    # All operations here are read-only. Start a fresh authenticated
+    # management TCP session after enabling the WARP peer. If a read is
+    # interrupted, repeat the WHOLE gate once on another fresh session,
+    # under the same lock. No configuration write or lease is replayed.
+    by={a['label']:a for a in j['items']}
+    endpoint,port=j['args'][3:5]
+    live=isinstance(reader,PilotAPI)
+    for attempt in range(1,3 if live else 2):
+        phase='MANAGEMENT_SESSION'
+        try:
+            if live:
+                reader.refresh()
+                emit('ADMISSION_SESSION',{'attempt':attempt,'fresh_authenticated_session':True})
+            phase='ACTIVE_GUARDS';no_admission(reader,j);active_order(reader,j)
+            emit('ADMISSION_CHECK',{'attempt':attempt,'stage':phase,'passed':True})
+            phase='HANDSHAKE'
+            for _ in range(15):
+                r=checked(reader,by['peer'],False)
+                if p.fresh_peer(r,endpoint,port):break
+                time.sleep(2)
+            need(p.fresh_peer(r,endpoint,port),'WARP_HANDSHAKE')
+            emit('ADMISSION_CHECK',{'attempt':attempt,'stage':phase,'passed':True})
+            phase='ROUTE_PROOF';route_proof(reader,j,main)
+            emit('ADMISSION_CHECK',{'attempt':attempt,'stage':phase,'passed':True})
+            phase='CURRENT_CANDIDATE';current_candidate(reader,base,j)
+            emit('ADMISSION_CHECK',{'attempt':attempt,'stage':phase,'passed':True})
+            phase='EXISTING_CONNECTIONS';no_existing_candidate(reader,j)
+            emit('ADMISSION_CHECK',{'attempt':attempt,'stage':phase,'passed':True})
+            phase='COUNTERS';before=counters(reader,j)
+            no_admission(reader,j)
+            emit('ADMISSION_CHECK',{'attempt':attempt,'stage':phase,'passed':True})
+            return before
+        except (TimeoutError,ConnectionError,OSError) as e:
+            retry=live and attempt==1
+            emit('ADMISSION_TRANSPORT',{'attempt':attempt,'stage':phase,'reason':type(e).__name__,'retry_read_gate':retry})
+            if not retry:raise
+        except Exception as e:
+            emit('ADMISSION_CHECK',{'attempt':attempt,'stage':phase,'passed':False,'reason':code(e)})
+            raise
+    raise ValueError('ADMISSION_READBACK_UNPROVEN')
+
 def job(version,peer,binding,base,reader,call):
     need(version==7 and peer==c.PEER,'OPSS_ONLY')
     journal=Journal(base.path.with_name('r81-warp-router-pilot.json'))
@@ -556,13 +626,7 @@ def job(version,peer,binding,base,reader,call):
             step='ENABLE_'+label.upper()
             toggle(j,journal,reader,call,by[label],False,settle=True)
         step='ACTIVE_GUARD_AND_ROUTE'
-        need(not lease_rows(reader,j),'PREMATURE_LEASE');active_order(reader,j)
-        for _ in range(15):
-            r=checked(reader,by['peer'],False)
-            if p.fresh_peer(r,endpoint,port):break
-            time.sleep(2)
-        route_proof(reader,j,main);current_candidate(reader,base,j);no_existing_candidate(reader,j)
-        before=counters(reader,j)
+        before=admission_readback(reader,base,j,main)
         step='ADMIT'
         # Journal intent before admission; no renewal. A dead worker cannot
         # keep this destination selected beyond the router-local TTL.
@@ -578,8 +642,11 @@ def job(version,peer,binding,base,reader,call):
         step='AUTO_EXPIRY'
         need(expire(j,journal,reader,TTL+15),'LIVE_LEASE_NOT_EXPIRED');emit('LEASE_EXPIRED',{'router_local_expiry':True,'ordinary_routing_restored_for_new_connections':True})
         good=True
-    except (TimeoutError,ConnectionError,OSError):
-        interrupted=True;raise
+    except (TimeoutError,ConnectionError,OSError) as e:
+        interrupted=True
+        emit('TRANSPORT_INTERRUPTED',{'stage':step,'reason':type(e).__name__,
+            'lease_attempted':j['lease_attempted'],'admitted':j['admitted'],'recovery_only':True})
+        raise
     except Exception as e:
         info={'stage':step,'reason':code(e)}
         if isinstance(e,(TypeError,AttributeError,NameError,KeyError,ImportError,IndexError)):
@@ -593,7 +660,7 @@ def job(version,peer,binding,base,reader,call):
 
 def worker():
     exact.TARGETS[7]=('OPSS',c.PEER,'unused');exact.exchange=p.exchange;exact.retry_lock=p.pilot_lock
-    need(exact.run_v7(job),'PILOT_REVIEW')
+    need(exact.run_v7(job,session_factory=PilotAPI),'PILOT_REVIEW')
     print(MARKER,flush=True)
 
 def root():
