@@ -564,6 +564,45 @@ def rpc(sock,mode):
     need(d.get('mode')==mode and all(type(d.get(k)) is int and 0<=d[k]<=256 for k in ('sent','received')) and type(d.get('tls')) is bool and type(d.get('returncode')) is int,'RELAY_SCHEMA')
     return d
 
+def disabled_flag(row):
+    # RouterOS print projection omits unset properties; flag booleans can
+    # also appear as an empty *present* value. Only interpret this flag
+    # after exact object identification. Never normalize an unknown value.
+    if 'disabled' not in row:return False,'ABSENT'
+    value=row['disabled']
+    if value in ('false','no'):return False,'FALSE'
+    if value in ('true','yes'):return True,'TRUE'
+    if value=='':return True,'PRESENT_FLAG'
+    raise ValueError('OUTAGE_DISABLED_FLAG_UNKNOWN')
+
+def require_disabled(item,row,expected,phase):
+    actual,form=disabled_flag(row)
+    emit('OUTAGE_STATE_READBACK',{'phase':phase,'object':item['label'],'disabled':actual,'flag_form':form,'expected_disabled':expected})
+    need(actual is expected,'OUTAGE_DISABLED_UNPROVEN' if expected else 'OUTAGE_ENABLED_UNPROVEN')
+    return actual
+
+def packet_counter(row,zero_if_absent=False):
+    if 'packets' not in row:
+        # New rule counters sometimes omit zero. Never treat a missing
+        # counter as a successful negative-phase return/send proof.
+        need(zero_if_absent,'OUTAGE_PACKET_COUNTER_MISSING')
+        return 0
+    v=row['packets']
+    need(isinstance(v,str) and re.fullmatch('[0-9]+',v),'OUTAGE_PACKET_COUNTER_FORMAT')
+    return int(v)
+
+def owned_packet_counter(reader,item,zero_if_absent=False):
+    row=check(reader,item)
+    if 'packets' not in row:
+        # Some ROS print projections expose counters only in stats mode.
+        # Correlate the stats row to the already verified exact object.
+        comment=item['match']['comment']
+        stats=p.rows(reader,item['path'],'comment,packets',['=stats=','?comment='+comment])
+        statrow=exact.one(stats,'comment',comment)
+        need(statrow is not None and statrow.get('.id')==item['id'],'OUTAGE_STATS_IDENTITY')
+        row=statrow
+    return packet_counter(row,zero_if_absent)
+
 def owned_toggle(reader,call,j,journal,item,disabled):
     # Only the already-created test route or peer, never the production
     # interface or routing table. Cleanup accepts either enabled state.
@@ -571,11 +610,11 @@ def owned_toggle(reader,call,j,journal,item,disabled):
          item.get('attempted') and OID.fullmatch(item.get('id') or '') and
          sum(a is item for a in j['items'])==1 and type(disabled) is bool,'OUTAGE_TOGGLE_SCOPE')
     row=check(reader,item,False)
-    need(p.on(row.get('disabled'))== (not disabled) and row.get('disabled') in ('true','false','yes','no'),'OUTAGE_TOGGLE_PRIOR_STATE')
+    require_disabled(item,row,not disabled,'BEFORE_TOGGLE')
     j['outage_intent']={'label':item['label'],'disabled':disabled};journal.save(j)
     call(p.cmd(item['path'],'set',{'.id':item['id'],'disabled':'yes' if disabled else 'no'}))
     row=check(reader,item,False)
-    need((p.on if disabled else p.off)(row.get('disabled')),'OUTAGE_TOGGLE_READBACK')
+    require_disabled(item,row,disabled,'AFTER_TOGGLE')
     j.pop('outage_intent');journal.save(j)
 
 def phase_evidence(mode,result,before,after):
@@ -677,11 +716,10 @@ def job(version,peer,binding,base_journal,reader,call):
             for a in items:
                 expected_disabled=(a['label']=='route' and route_down) or (a['label']=='peer' and peer_down)
                 r=check(reader,a,not expected_disabled)
-                if expected_disabled:need(p.on(r.get('disabled')),'OUTAGE_DISABLED_UNPROVEN')
-                elif a['label'] in ('route','peer'):need(p.off(r.get('disabled')),'OUTAGE_ENABLED_UNPROVEN')
+                if a['label'] in ('route','peer'):require_disabled(a,r,expected_disabled,mode)
             route=check(reader,by['route'],not route_down)
-            if route_down:need(p.on(route.get('disabled')) and not p.switch_set(route,'active'),'OUTAGE_ROUTE_STILL_ACTIVE')
-            else:need(p.on(route.get('active')) and route.get('immediate-gw') in (w,w+'@main',target+'%'+w),'WARP_ROUTE_INACTIVE')
+            if route_down:need(disabled_flag(route)[0] and not p.switch_set(route,'active'),'OUTAGE_ROUTE_STILL_ACTIVE')
+            else:need(p.switch_set(route,'active') and route.get('immediate-gw') in (w,w+'@main',target+'%'+w),'WARP_ROUTE_INACTIVE')
             # No alternate peer or route exists in the dedicated test table.
             peers=p.rows(reader,PEERS,'interface,disabled')
             need([r.get('.id') for r in peers if r.get('interface')==w]==[by['peer']['id']],'OUTAGE_OTHER_PEER')
@@ -690,11 +728,11 @@ def job(version,peer,binding,base_journal,reader,call):
             need([p.best_route(rs,x) for x in (LOCAL,target,endpoint)]==baseline_paths,'MAIN_PATH_DRIFT')
             src_routes=p.best_route(rs,source)
             need(len(src_routes)==1 and src_routes[0].get('dst-address')==source+'/32' and i in src_routes[0].get('immediate-gw',''),'IPIP_RETURN_ROUTE')
-        def measure(mode):
+        def measure(mode,initial=False):
             q=check(reader,by['peer'],mode!='PEER_DOWN')
-            return [p.counter(q,'rx'),p.counter(q,'tx'),*(int(check(reader,by[k])['packets']) for k in COUNTERS)]
+            return [p.counter(q,'rx'),p.counter(q,'tx'),*(owned_packet_counter(reader,by[k],zero_if_absent=(initial and mode=='UP') or k=='drop-ipip-in') for k in COUNTERS)]
         def probe(mode):
-            guard(mode);before=measure(mode)
+            guard(mode);before=measure(mode,True)
             with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
                 s.settimeout(45);s.connect(str(HERE/'relay.sock'))
                 proof=rpc(s,mode)
@@ -706,6 +744,11 @@ def job(version,peer,binding,base_journal,reader,call):
         probe('ROUTE_DOWN')
         step='ROUTE_RESTORE'
         owned_toggle(reader,call,j,journal,by['route'],False)
+        for _ in range(6):
+            r=check(reader,by['route'])
+            if p.switch_set(r,'active'):break
+            time.sleep(1)
+        else:raise ValueError('OUTAGE_ROUTE_RESTORE_INACTIVE')
         guard()
         step='PEER_DOWN'
         owned_toggle(reader,call,j,journal,by['peer'],True)
