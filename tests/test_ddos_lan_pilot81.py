@@ -1,4 +1,6 @@
-import base64, copy, unittest
+import base64, copy, json, os, tempfile, unittest
+from pathlib import Path
+from contextlib import ExitStack
 from unittest.mock import Mock,patch
 import source_ddos_lan_pilot81 as m
 K=base64.b64encode(b'x'*32).decode()
@@ -120,4 +122,106 @@ class TestLanPilot(unittest.TestCase):
         with patch.object(m,'lease_rows',return_value=[self.lease(dynamic='false')]),patch.object(m,'toggle') as toggle,self.assertRaises(ValueError):
             m.cleanup(self.j,Mock(),'b',Mock(),call)
         self.assertEqual(toggle.call_args.args[-2]['label'],'mark');call.assert_not_called()
+    def test_expiry_requires_reader_and_is_bounded(self):
+        self.j.update(lease_attempted=True,lease_id='*99')
+        now=[0]
+        with patch.object(m.time,'monotonic',side_effect=lambda:now[0]),patch.object(m.time,'sleep',side_effect=lambda n:now.__setitem__(0,now[0]+n)),patch.object(m,'lease_rows',return_value=[self.lease()]) as rows:
+            reader=Mock()
+            self.assertFalse(m.expire(self.j,Mock(),reader,3))
+            self.assertEqual(now[0],3)
+            self.assertEqual(rows.call_count,3)
+            self.assertTrue(all(a.args[0] is reader for a in rows.call_args_list))
+        self.assertTrue(self.j['lease_attempted'])
+    def exercise_job(self,fail_pretest=False):
+        # Execute the real job, grant and expire with a router-like address
+        # list and clock. Do not mock expire: both call sites must pass the
+        # actual reader and exercise router-local expiration.
+        clock=[0];lease=[None];state={};events=[];saved=[];messages=[]
+        def sleep(n):clock[0]+=n
+        def router_rows(reader,path,fields,q=()):
+            if path==m.c.WG:return []
+            if path==m.AL:
+                if lease[0] is None:return []
+                tag,end=lease[0]
+                if clock[0]>=end and not fail_pretest:
+                    lease[0]=None;return []
+                remain=max(1,int(end-clock[0]))
+                return [dict(list=tag,comment=tag,address=ARGS[-1],dynamic='true',disabled='false',timeout=str(remain)+'s',**{'.id':'*AA'})]
+            raise AssertionError(path)
+        def call(words):
+            path,op=words[0].rsplit('/',1);path+='/'
+            fields=dict(w[1:].split('=',1) for w in words[1:])
+            if path==m.AL:
+                self.assertEqual(op,'add');self.assertTrue(saved[-1]['lease_attempted'])
+                ttl=int(fields['timeout'][:-1]);events.append(('grant',ttl))
+                # No surviving prior grant; pretest cannot admit traffic.
+                self.assertIsNone(lease[0])
+                if ttl==8:self.assertTrue(all(r.get('disabled')=='true' for r in state.values() if r.get('disabled') is not None))
+                lease[0]=(fields['list'],clock[0]+ttl)
+                return []
+            if op=='add':
+                label=next(a['label'] for a in saved[-1]['items'] if a['attempted'] and a['label'] not in state)
+                a=next(a for a in saved[-1]['items'] if a['label']==label)
+                state[label]=dict(a['match'],**{'.id':'*'+format(len(state)+1,'X')})
+                if path!=m.c.TABLE:state[label]['disabled']='true'
+                return []
+            if op=='set':
+                row=next(r for r in state.values() if r['.id']==fields['.id']);row['disabled']='false' if fields['disabled']=='no' else 'true'
+                events.append(('toggle',fields['disabled']))
+                return []
+            raise AssertionError(words[0])
+        def row(reader,a):return state.get(a['label'])
+        def cleanup(j,*args):
+            events.append(('cleanup',j['admitted']))
+            if not fail_pretest:
+                self.assertFalse(j['lease_attempted']);self.assertIsNone(lease[0])
+        def emit(k,d):messages.append((k,d))
+        def save(j):saved.append(copy.deepcopy(j))
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            d=Path(tmp);(d/'lan-pilot.json').write_text(json.dumps(dict(endpoint=ARGS[3],target=ARGS[-1],ports=[],feed=[])))
+            (d/'warp-profile').write_text('[Interface]\nAddress = '+ARGS[2]+'\nPrivateKey = '+K+'\n[Peer]\nPublicKey = '+K+'\nEndpoint = '+ARGS[3]+':2408\n')
+            journal=Mock();journal.load.return_value=None;journal.save.side_effect=save
+            stack.enter_context(patch.dict(os.environ,{'CREDENTIALS_DIRECTORY':tmp}))
+            stack.enter_context(patch.object(m,'HERE',d))
+            stack.enter_context(patch.object(m,'Journal',return_value=journal))
+            stack.enter_context(patch.object(m.s,'qualify',return_value=(ARGS[-3],ARGS[-2])))
+            stack.enter_context(patch.object(m,'route_paths',return_value=['outer','target']))
+            stack.enter_context(patch.object(m.p,'pub',return_value=K))
+            stack.enter_context(patch.object(m.p,'rows',side_effect=router_rows))
+            stack.enter_context(patch.object(m.c,'foreign',return_value={k:[] for k in m.c.MENUS}))
+            stack.enter_context(patch.object(m.s,'row',side_effect=row))
+            stack.enter_context(patch.object(m.s,'add_fields',side_effect=lambda a,private,reader:a['match']))
+            stack.enter_context(patch.object(m,'active_order',return_value=True))
+            stack.enter_context(patch.object(m,'route_proof',return_value=True))
+            stack.enter_context(patch.object(m,'current_candidate',return_value=True))
+            stack.enter_context(patch.object(m,'no_existing_candidate',return_value=True))
+            stack.enter_context(patch.object(m.p,'fresh_peer',return_value=True))
+            stack.enter_context(patch.object(m,'counters',side_effect=[{'mark':0,'guard':0,'nat':0,'return-counter':0},{'mark':4,'guard':0,'nat':1,'return-counter':3}]))
+            stack.enter_context(patch.object(m,'cleanup',side_effect=cleanup))
+            stack.enter_context(patch.object(m,'emit',side_effect=emit))
+            stack.enter_context(patch.object(m.time,'monotonic',side_effect=lambda:clock[0]))
+            stack.enter_context(patch.object(m.time,'sleep',side_effect=sleep))
+            reader=Mock()
+            result=m.job(7,m.c.PEER,'b',Mock(path=d/'base'),reader,call)
+        return result,events,messages,saved
+    def test_job_reaches_live_lease_and_automatic_expiry(self):
+        result,events,messages,saved=self.exercise_job()
+        self.assertTrue(result)
+        self.assertEqual([x for x in events if x[0]=='grant'],[('grant',8),('grant',60)])
+        self.assertEqual(events[-1],('cleanup',False))
+        keys=[k for k,_ in messages]
+        self.assertLess(keys.index('LEASE_PRETEST'),keys.index('FENCE_STAGE'))
+        self.assertLess(keys.index('FENCE_STAGE'),keys.index('LIVE_ADMISSION'))
+        self.assertLess(keys.index('LIVE_ADMISSION'),keys.index('LEASE_EXPIRED'))
+        entry=dict(messages)['LIVE_COUNTERS']
+        self.assertTrue(entry['actual_lan_packets_observed'])
+        self.assertFalse(entry['customer_tls_egress_proven'])
+        self.assertFalse(saved[-1]['lease_attempted'])
+    def test_job_pretest_timeout_never_admits(self):
+        result,events,messages,saved=self.exercise_job(fail_pretest=True)
+        self.assertFalse(result)
+        self.assertEqual([x for x in events if x[0]=='grant'],[('grant',8)])
+        self.assertFalse(any(x[0]=='toggle' for x in events))
+        self.assertEqual(dict(messages)['REVIEW'],{'stage':'LEASE_PRETEST_EXPIRY','reason':'LEASE_PRETEST_NOT_EXPIRED'})
+        self.assertNotIn('LIVE_ADMISSION',dict(messages))
 if __name__=='__main__':unittest.main()
