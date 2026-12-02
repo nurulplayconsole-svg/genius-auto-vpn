@@ -1,0 +1,93 @@
+ISP_AUTH=D/'opss-isp-failover-v1.json'
+
+def marker_ok(v,r,w):
+    return (set(v)=={'schema','peer','digest','legacy_nonce','created','mode'} and
+        v['schema']==1 and v['peer']==PEER and v['digest']==r['digest'] and
+        v['legacy_nonce']==w['nonce'] and v['mode']=='ISP_FALLBACK' and
+        type(v['created']) is int and 0<v['created']<=time.time()+2)
+
+def baseline():
+    # Only stage the policy. A transient lease or pending natural worker
+    # operation must not prevent safe source deployment. The locked worker
+    # still owns all router changes and requires live exact object proof.
+    need(not os.path.lexists(STRICT),'STRICT_MARKER_PRESENT')
+    j,b,r,uid,p,v,c=known_authorities()
+    w=doc(LEGACY_AUTH,limit=4096)
+    need(scoped_auth(doc(VERIFIED_AUTH,limit=4096),r,p,VERIFIED_HOSTS),'EXPANDED_AUTH_IDENTITY')
+    need(recovery_marker_ok(doc(RECOVERY_AUTH,limit=4096),r,p),'RECOVERY_AUTH_IDENTITY')
+    pt=b.get('port81') or {}
+    need(b.get('state')=='OWNED' and not b.get('failover81') and b.get('objects') and
+        (b.get('quarantine') or {}).get('phase')!='ISOLATING' and
+        pt.get('phase')=='ACTIVE' and pt.get('expanded') is True and pt.get('objects'),'BASE_NOT_READY')
+    path=next(ROOT.glob('*/r81-warp-router-pilot.json')).with_name(PAIR_SIDE)
+    raw,meta=read(path,(uid,),limit=65536);need(not meta.st_mode&0o077,'PAIR_SIDE_PRIVATE')
+    state=json.loads(raw)
+    need(state.get('peer')==PEER and state.get('digest')==r['digest'] and state.get('binding')==j['binding'] and
+        state.get('nonce')==p['nonce'] and state.get('schema') in (1,2,3) and
+        state.get('phase') in ('ACTIVE','READY','ROLLED_BACK','EXPANDING','CONTRACTING','STAGING','ROLLBACK','REVIEW'),'PAIR_IDENTITY')
+    return r,p,w,v,c
+
+def apply():
+    for path,h in PINS.items():need(sha(read(Path(path))[0])==h,'SOURCE_DRIFT_'+Path(path).name.upper().replace('.','_'))
+    r,p,w,v,c=baseline()
+    if os.path.lexists(ISP_AUTH):
+        need(installed() and marker_ok(doc(ISP_AUTH,limit=4096),r,w),'EXISTING_MODE_OR_SOURCE_DRIFT')
+        emit('ALREADY_ENABLED',{'peer':PEER,'mode':'ISP_FALLBACK'});return
+    raws={path:read(path) for path in FILES}
+    matches={path:sha(raw) for path,(raw,_) in raws.items()}
+    need(all(h in (OLD_HASH[path.name],NEW_HASH[path.name]) for path,h in matches.items()),'SOURCES_DRIFT')
+    payload=json.loads(zlib.decompress(base64.b64decode(PAYLOAD)))
+    new={path:base64.b64decode(payload[path.name]) for path in FILES}
+    for path,data in new.items():
+        need(sha(data)==NEW_HASH[path.name],'PAYLOAD_INTEGRITY');compile(data,path.name,'exec')
+    back=Path(tempfile.mkdtemp(prefix='GENIUS_R81_OPSS_FAILOVER156.',dir='/root'));os.chmod(back,0o700)
+    for path,(raw,_) in raws.items():atomic(back/path.name,raw)
+    atomic(back/'receipt.json',json_bytes({'schema':1,'peer':PEER,'mode':'ISP_FALLBACK','original':{str(path):h for path,h in matches.items()},'new':NEW_HASH}))
+    changed=[]
+    try:
+        need(not os.path.lexists(ISP_AUTH) and baseline()==(r,p,w,v,c),'AUTH_CHANGED')
+        for path in FILES:
+            need(sha(read(path)[0])==matches[path],'SOURCE_CHANGED')
+            if matches[path]!=NEW_HASH[path.name]:
+                atomic(path,new[path],raws[path][1]);changed.append(path)
+        need(installed() and baseline()==(r,p,w,v,c) and not os.path.lexists(ISP_AUTH),'INSTALL_READBACK')
+        a={'schema':1,'peer':PEER,'digest':r['digest'],'legacy_nonce':w['nonce'],'created':int(time.time()),'mode':'ISP_FALLBACK'}
+        atomic(ISP_AUTH,json_bytes(a),mode=0o644)
+        need(marker_ok(doc(ISP_AUTH,limit=4096),r,w),'MARKER_READBACK')
+    except BaseException:
+        if not os.path.lexists(ISP_AUTH):
+            for path in reversed(changed):atomic(path,*raws[path])
+        raise
+    emit('ENABLED',{'peer':PEER,'backup':str(back),'mode':'ISP_FALLBACK','handshake_max_age_seconds':150,'lease_ttl_seconds':900,'ordinary_egress_proven':False,'existing_connections_flushed':False,'other_policy_unchanged':True})
+    print('RESULT=R81_OPSS_ISP_FALLBACK_REQUESTED; LIVE_MODE_NOT_YET_VERIFIED',flush=True)
+    print('NO_DIRECT_ROUTER_WRITES; NO_VPN_RESTART; NO_FORCED_CYCLE; NO_SCHEDULER_EDIT; NO_OTHER_ROUTER_CHANGES; NO_GITHUB_UPDATE',flush=True)
+
+def status():
+    need(installed(),'SOURCE_NOT_INSTALLED')
+    j,b,r,uid,p,v,c=known_authorities()
+    w=doc(LEGACY_AUTH,limit=4096)
+    need(marker_ok(doc(ISP_AUTH,limit=4096),r,w),'MODE_NOT_AUTHORIZED')
+    d=sample();emit('STATUS',d)
+    mode=d.get('isp_fallback_state');ready=d.get('routing')=='SYNCED' and d.get('port_binding')=='CURRENT'
+    if d.get('isp_failover_enabled') is True and mode=='WARP_ACTIVE_READBACK' and ready:
+        print('RESULT=R81_OPSS_FAILOVER_MODE_WARP_READBACK_PASS; ACTUAL_ISP_OUTAGE_TEST_UNPROVEN',flush=True)
+    elif d.get('isp_failover_enabled') is True and mode=='SELECTION_WITHDRAWN_READBACK':
+        print('RESULT=R81_OPSS_WARP_SELECTION_WITHDRAWN; ORDINARY_EGRESS_UNPROVEN',flush=True)
+    else:
+        print('RESULT=R81_OPSS_FAILOVER_MODE_WAIT_NATURAL_CYCLE; CURRENT_READBACK_UNCONFIRMED',flush=True)
+
+def main():
+    need(os.geteuid()==0,'ROOT_REQUIRED');safe_parent(Path('/root'))
+    fd=os.open('/root/.r81-opss-extra.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
+    try:
+        st=os.fstat(fd);need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o077,'LOCK')
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if sys.argv[1:]==['--apply','--accept-isp-ip-exposure']:apply();status();return 0
+        if sys.argv[1:]==['--status']:status();return 0
+        raise ValueError('USE_APPLY_ACCEPT_ISP_IP_EXPOSURE_OR_STATUS')
+    finally:os.close(fd)
+
+if __name__=='__main__':
+    try:sys.exit(main())
+    except (Exception,KeyboardInterrupt) as e:
+        s=str(e);print('R81_OPSS_FAILOVER156_REVIEW='+(s if re.fullmatch('[A-Z0-9_]{1,100}',s) else type(e).__name__),flush=True);sys.exit(1)
